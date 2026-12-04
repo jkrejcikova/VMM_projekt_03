@@ -1,9 +1,0 @@
-Prediktor,VIF,Tolerance (1/VIF)
-dist_m,2.636,0.379
-angle_deg,2.504,0.399
-shotType_Head,1.288,0.776
-shotType_LeftFoot,1.256,0.796
-shotType_Unknown,1.235,0.809
-sit_DirectFreekick,1.129,0.885
-sit_FromCorner,1.045,0.957
-sit_SetPiece,1.074,0.931

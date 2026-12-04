@@ -1,18 +1,19 @@
 =============================================================================
-SOUHRNNÁ ZPRÁVA: PŘEDZPRACOVÁNÍ DAT STŘELECKÉ ÚSPĚŠNOSTI (VÍCE FOTBALOVÝCH LIG)
+SOUHRNNÁ ZPRÁVA: PŘEDZPRACOVÁNÍ DAT STŘELECKÉ ÚSPĚŠNOSTI (12 HRÁČŮ ASTON VILLY)
 =============================================================================
 1. Počáteční stav datové sady:
    - Zdrojový soubor:             shots_outcome_Final.csv
    - Počáteční počet záznamů:     1000 střel
 
-2. Přehled vyřazených záznamů:
-   - Vlastní góly (OwnGoal):      2 střel (neodpovídají útočnému záměru)
-   - Chybějící souřadnice X či Y: 263 střel (uloženo do shots_missing_xy.csv)
+2. Přehled vyřazených a neúplných záznamů:
+   - Vlastní góly (OwnGoal):      2 střel – vyřazeny (neodpovídají útočnému záměru)
+   - Chybějící souřadnice X či Y: 263 střel (chybí X 98, Y 177, obě 12; 27 gólů)
+       -> NEVYŘAZENY úplně: jsou v data/all_shots.csv (příznak xy_chybi) a skript 2 je používá
+          pro analýzy bez polohy a pro vícenásobnou imputaci polohy (kontrola robustnosti).
+       -> Do clean_shots.csv (prostorové metody, mapy) jdou jen střely s oběma souřadnicemi.
    - Neplatné / chybné hodnoty:   0 střel (žádné hodnoty mimo platný definiční obor)
-   -------------------------------------------------------------------------
-   - Celkem vyřazeno záznamů:     265 střel (26.5%)
 
-3. Finální analyzovaný vzorek (clean_shots.csv):
+3. Vzorek pro prostorové metody (clean_shots.csv; všech 998 střel je v all_shots.csv):
    - Konečný počet střel:         735
    - Počet vstřelených gólů:      63 (8.57%)
    - Z toho pokutových kopů:      6 (3 gólů)

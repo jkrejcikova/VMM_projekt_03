@@ -1,2 +1,4 @@
 1) co s daty kde chybí x nebo y? 263 hodnot, nejde spocitat vzdalenost a uhel
-2) 
+   -> VYŘEŠENO: nezahazujeme je. Analýzy bez polohy běží na všech střelách, polohu doplňuje vícenásobná
+      imputace (kody/robustnost.py), závěry porovnává příloha F v vystupy/doporuceni_pro_trenery.md.
+2)

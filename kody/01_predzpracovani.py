@@ -35,11 +35,33 @@ df = df_raw[df_raw['result'] != 'OwnGoal'].copy()
 df['goal'] = (df['result'] == 'Goal').astype(int)
 print(f'Vyřazeno {n_owngoals} vlastních gólů. Zbylo gólů: {df["goal"].sum()}.')
 
-# 3. Vyřazení střel bez souřadnic X/Y
-# Vyřazení řádků bez souřadnic (nezbytné pro následný výpočet geometrie).
-mask_missing_xy = df['X'].isna() | df['Y'].isna()
+# 3. Střely bez souřadnic X/Y
+# Chybí-li X nebo Y, nelze přímo spočítat vzdálenost a úhel. Takové střely NEZAHAZUJEME úplně:
+#   - data/clean_shots.csv  = jen střely s oběma souřadnicemi (prostorové metody, mapy),
+#   - data/all_shots.csv    = všechny střely s příznakem xy_chybi; používá je skript 2 pro analýzy,
+#     které polohu nepotřebují (typ zakončení, akce, situace, góly vs. xG), a pro vícenásobnou
+#     imputaci polohy (u většiny z nich je známá jedna souřadnice a u všech xG).
+df['xy_chybi'] = (df['X'].isna() | df['Y'].isna()).astype(int)
+mask_missing_xy = df['xy_chybi'] == 1
+print(f'Bez souřadnic je {mask_missing_xy.sum()} střel (chybí X: {df.X.isna().sum()}, chybí Y: '
+      f'{df.Y.isna().sum()}, obě: {(df.X.isna() & df.Y.isna()).sum()}).')
+
+
+def dopln_geometrii(d):
+    """Přepočet na metry a geometrie střely; kde souřadnice chybí, zůstane NaN."""
+    d = d.copy()
+    d['x_m'] = d['X'] * 105.0
+    d['y_m'] = d['Y'] * 68.0
+    dx = 105.0 - d['x_m']
+    d['dist_m'] = np.sqrt(dx ** 2 + (34.0 - d['y_m']) ** 2)
+    d['angle_deg'] = np.degrees(np.abs(np.arctan2(34.0 + 3.66 - d['y_m'], dx)
+                                       - np.arctan2(34.0 - 3.66 - d['y_m'], dx)))
+    return d
+
+
+df_all = dopln_geometrii(df)
 df_clean = df[~mask_missing_xy].copy()
-print(f'Smazáno {mask_missing_xy.sum()} střel bez souřadnic. Zůstává {len(df_clean)} střel.')
+print(f'Do prostorové analýzy jde {len(df_clean)} střel se souřadnicemi.')
 
 # 4. Přepočet na reálné metry
 # Rozměry hřiště: 105x68 m. Původní X, Y jsou v rozsahu 0-1.
@@ -87,3 +109,14 @@ df_clean = df_clean[sloupce_poradi]
 # Uložení finálního datasetu
 df_clean.to_csv(DATA_OUT, index=False, encoding='utf-8')
 print(f'Hotovo. Uloženo do {DATA_OUT}')
+
+# 7. Všechny střely (včetně těch bez souřadnic) se stejnými úpravami kategorií
+df_all['shotType'] = df_all['shotType'].fillna('Unknown').replace({'OtherBodyPart': 'Other'})
+df_all['lastAction'] = df_all['lastAction'].where(df_all['lastAction'].isin(akce_counts.index), 'Other')
+df_all['lastAction'] = df_all['lastAction'].replace({a: 'Other' for a in vzacne_akce})
+df_all['is_penalty'] = (df_all['situation'] == 'Penalty').astype(int)
+df_all['has_assist'] = (df_all['player_assisted'] != 'NA').astype(int)
+df_all = df_all.drop(columns=sloupce_vyradit)[sloupce_poradi + ['xy_chybi']]
+DATA_ALL = os.path.join(DATA_DIR, 'all_shots.csv')
+df_all.to_csv(DATA_ALL, index=False, encoding='utf-8')
+print(f'Všechny střely ({len(df_all)}, z toho {int(df_all.xy_chybi.sum())} bez souřadnic) uloženy do {DATA_ALL}')

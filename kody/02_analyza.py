@@ -61,7 +61,9 @@ from sklearn.decomposition import PCA, FactorAnalysis
 from sklearn.cluster import KMeans
 from sklearn.metrics import adjusted_rand_score, roc_auc_score, silhouette_score
 from sklearn.model_selection import RepeatedStratifiedKFold
+from statsmodels.stats.multitest import multipletests
 
+import robustnost as rb
 from pomucky import DATA, TYPY_ZAKONCENI, agregat, jadrova_masa, logit_p, mrizka, nacti, nw_plocha, wilson
 
 warnings.filterwarnings('ignore')
@@ -341,7 +343,8 @@ def krok3_shluky(df):
     stabilita řezu se ověřuje shodou s K-means (upravený Randův index).
     """
     print('\n[3] Shlukování střel podle polohy (Ward, kontrola K-means)')
-    Z = StandardScaler().fit_transform(df[GEOMETRIE])
+    skaler = StandardScaler().fit(df[GEOMETRIE])
+    Z = skaler.transform(df[GEOMETRIE])
     link = linkage(Z, method='ward')
     silueta = {k: float(silhouette_score(Z, fcluster(link, k, 'maxclust'))) for k in range(2, 7)}
     print('    silueta: %s' % ', '.join('k = %d: %.3f' % kv for kv in silueta.items()))
@@ -386,7 +389,11 @@ def krok3_shluky(df):
         nova[slabe] *= 1 - podil
         nova[silne] += uvolneno * vaha[silne] / vaha[silne].sum()
         presun[podil] = 100 * float((nova * t.konverze_pct / 100).sum())
+    # Středy shluků ve standardizovaném prostoru: imputované střely se přiřadí k nejbližšímu středu.
+    stredy = pd.DataFrame(Z, index=df.index).groupby(df_s.shluk.to_numpy()).mean()
     return {'tabulka': t, 'silueta': silueta, 'ari': ari, 'chi2': float(chi2), 'p_chi2': float(p_chi2),
+            'skaler': skaler, 'stredy': stredy, 'stitky': df_s.shluk,
+            'logit_b': (b0, b1),
             'prumer_pct': prumer, 'OR_m': float(np.exp(b1)), 'p_vzd': float(mod.pvalues['dist_m']),
             'prahy': prahy, 'presun': presun, 'slabe': list(slabe), 'silne': list(silne),
             'podil_slabe_pct': 100 * float(vaha[slabe].sum())}
@@ -463,12 +470,22 @@ def krok5_modely(df):
     print('\n[5] Vícerozměrné modely: logistická regrese gólu a regrese kvality šance (logit xG)')
     X = _navrh(df)
     Xc = sm.add_constant(X)
-    logit = sm.Logit(df.goal, Xc).fit(disp=False, maxiter=200)
-    ef_gol = _efekty(logit)
+    # Střely jednoho hráče nejsou nezávislé (Barkley má víc než třetinu vzorku) → u každého koeficientu
+    # se bere větší ze dvou chyb: klasické a shlukované podle hráče (viz rb.konzervativni).
+    tk = rb.logit_kons(df.goal, Xc, df.player)
+    logit = tk.attrs['model']
+    ef_gol = rb.jako_pomery(tk)
+    ef_gol.index = [POPISY_EFEKTU.get(i, i) for i in ef_gol.index]
+    # Vzdálenost a úhel jsou předem dané hlavní hypotézy. Zbylých 12 kategoriálních efektů (zakončení,
+    # akce, situace) je průzkumných a testují se naráz → Holmova korekce jen pro ně (hlídá falešné
+    # „objevy“ typu rohy p = 0,049).
+    kat = [i for i in ef_gol.index if i not in ('vzdálenost (+1 m)', 'úhel (+10°)')]
+    ef_gol['p_holm'] = np.nan
+    ef_gol.loc[kat, 'p_holm'] = multipletests(ef_gol.loc[kat, 'p'], method='holm')[1]
     lxg = np.log(df.xG / (1 - df.xG))
     ols = sm.OLS(lxg, Xc).fit(cov_type='HC3')
     ef_xg = _efekty(ols)
-    print('    Logit gólu: LLR χ² = %.1f, p = %s, pseudo R² = %.3f, %d gólů / %d parametrů'
+    print('    Logit gólu (konzervativní SE): LLR χ² = %.1f, p = %s, pseudo R² = %.3f, %d gólů / %d parametrů'
           % (logit.llr, cz_p(logit.llr_pvalue), logit.prsquared, int(df.goal.sum()), X.shape[1]))
     print(ef_gol.round(3).to_string())
     print('    Regrese logit(xG): R² = %.3f' % ols.rsquared)
@@ -504,16 +521,42 @@ def krok5_modely(df):
 # --------------------------------------------------------------------------------------------
 # Krok 6 – Střelci (→ individuální zpětná vazba)
 # --------------------------------------------------------------------------------------------
+# Herní role hráčů (kádr Aston Villy 2020/21). Bez ní by srovnání střelců měřilo hlavně to, že
+# stoper chodí na rohy a hlavičkuje z 8 m, kdežto záložník kope přímé kopy z 25 m.
+ROLE_HRACU = {
+    'Tyrone Mings': 'obránce', 'Ezri Konsa Ngoyo': 'obránce', 'Matt Targett': 'obránce',
+    'Ross Barkley': 'střední záložník', 'Douglas Luiz': 'střední záložník', 'John McGinn': 'střední záložník',
+    'Conor Hourihane': 'střední záložník', 'Marvelous Nakamba': 'střední záložník',
+    'Jack Grealish': 'křídlo', 'Bertrand Traoré': 'křídlo', 'Trézéguet': 'křídlo',
+    'Ollie Watkins': 'útočník',
+}
+
+
 def krok6_strelci(df):
-    print('\n[6] Střelci: liší se kvalitou vybíraných pozic? (Kruskal-Wallis)')
-    t = _profil(df, 'player')
+    """Liší se hráči výběrem pozic? Jen otevřená hra (standardky určuje role, ne rozhodnutí hráče)
+    a srovnání uvnitř stejné role – jinak by test měřil rozdíl stoper × záložník."""
+    print('\n[6] Střelci: liší se kvalitou vybíraných pozic? (Kruskal-Wallis, jen otevřená hra)')
+    hra = df[df.situation == 'OpenPlay'].copy()
+    hra['role'] = hra.player.map(ROLE_HRACU).fillna('jiná')
+    t = _profil(hra, 'player')
     t = t[t.pocet >= MIN_STREL_HRAC].sort_values('prum_xG')
-    H, p = stats.kruskal(*[df.loc[df.player == h, 'xG'] for h in t.index])
-    t['podil_z_daleka_pct'] = [100 * float((df.loc[df.player == h, 'dist_m'] > 16.5).mean()) for h in t.index]
-    print('    %d střelců s n ≥ %d: H = %.2f, p = %s' % (len(t), MIN_STREL_HRAC, H, cz_p(p)))
-    print(t[['pocet', 'goly', 'prum_vzdalenost_m', 'podil_z_daleka_pct', 'prum_xG', 'konverze_pct']]
+    t['role'] = t.index.map(ROLE_HRACU)
+    t['podil_z_daleka_pct'] = [100 * float((hra.loc[hra.player == h, 'dist_m'] > 16.5).mean()) for h in t.index]
+    H, p = stats.kruskal(*[hra.loc[hra.player == h, 'xG'] for h in t.index])
+    print('    všichni (%d střelců s n ≥ %d): H = %.2f, p = %s' % (len(t), MIN_STREL_HRAC, H, cz_p(p)))
+    uvnitr = {}
+    for role, skupina in t.groupby('role'):
+        if len(skupina) < 2:
+            continue
+        Hr, pr = stats.kruskal(*[hra.loc[hra.player == h, 'xG'] for h in skupina.index])
+        uvnitr[role] = {'H': float(Hr), 'p': float(pr), 'hraci': list(skupina.index)}
+        print('    uvnitř role %-17s (%d hráčů): H = %.2f, p = %s' % (role, len(skupina), Hr, cz_p(pr)))
+    H_role, p_role = stats.kruskal(*[g.xG for _, g in hra.groupby('role')])
+    print('    mezi rolemi: H = %.2f, p = %s' % (H_role, cz_p(p_role)))
+    print(t[['role', 'pocet', 'goly', 'prum_vzdalenost_m', 'podil_z_daleka_pct', 'prum_xG', 'konverze_pct']]
           .round(2).to_string())
-    return {'tabulka': t, 'H': float(H), 'p': float(p), 'min_strel': MIN_STREL_HRAC}
+    return {'tabulka': t, 'H': float(H), 'p': float(p), 'min_strel': MIN_STREL_HRAC, 'uvnitr': uvnitr,
+            'H_role': float(H_role), 'p_role': float(p_role), 'n_hra': len(hra)}
 
 
 # --------------------------------------------------------------------------------------------
@@ -788,22 +831,89 @@ def mapa_konverze(op):
             'typy': {t: {k: v for k, v in d.items() if k not in vracene} for t, d in vys.items()}}
 
 
-def chybejici_souradnice():
-    """Jsou vyřazené střely bez X/Y podobné ponechaným? (možné zkreslení výběrem)"""
-    raw = pd.read_csv(DATA.parent / 'shots_outcome_Final.csv', keep_default_na=False,
-                      na_values=['', 'NaN', 'nan', 'null', 'NULL'])
-    raw = raw[raw.result != 'OwnGoal']
-    chybi = raw.X.isna() | raw.Y.isna()
-    gol = raw.result == 'Goal'
-    hlava = raw.shotType == 'Head'
-    vys = {'n_chybi': int(chybi.sum()), 'goly_chybi': int((gol & chybi).sum()), 'goly_celkem': int(gol.sum()),
-           'konverze_chybi': 100 * float(gol[chybi].mean()), 'konverze_ponechano': 100 * float(gol[~chybi].mean()),
-           'hlavy_chybi_pct': 100 * float(chybi[hlava].mean()), 'vse_chybi_pct': 100 * float(chybi.mean())}
-    _, vys['p'], _, _ = stats.chi2_contingency(pd.crosstab(chybi, gol))
-    print('\n[0] Vyřazené střely bez souřadnic: %d (z toho %d z %d gólů), konverze %.1f %% vs. ponechané %.1f %%, '
-          'χ² p = %s; chybí %.0f %% hlaviček vs. %.0f %% všech střel'
-          % (vys['n_chybi'], vys['goly_chybi'], vys['goly_celkem'], vys['konverze_chybi'],
-             vys['konverze_ponechano'], cz_p(vys['p']), vys['hlavy_chybi_pct'], vys['vse_chybi_pct']))
+def nacti_vse_strely():
+    """Všechny střely (bez vlastních gólů) včetně těch bez souřadnic – data/all_shots.csv ze skriptu 1."""
+    d = pd.read_csv(DATA.parent / 'all_shots.csv', keep_default_na=False, na_values=[''])
+    for k in ('X', 'Y', 'x_m', 'y_m', 'dist_m', 'angle_deg', 'xG'):
+        d[k] = pd.to_numeric(d[k], errors='coerce')
+    return d
+
+
+def chybejici_souradnice(vse_all):
+    """Střely bez X/Y: jsou náhodné (MCAR)? Jak přesně umí imputace dopočítat vzdálenost?"""
+    vys = rb.chybejici_analyza(vse_all)
+    uplne = vse_all[(vse_all.xy_chybi == 0) & (vse_all.situation != 'Penalty')]
+    vys['validace'] = rb.validace_imputace(uplne)
+    print('\n[0] Střely bez souřadnic: %d z %d (chybí X %d, Y %d, obě %d), z toho %d z %d gólů'
+          % (vys['n'], vys['n_celkem'], vys['chybi_X'], vys['chybi_Y'], vys['chybi_obe'], vys['goly'],
+             vys['goly_celkem']))
+    print('    χ² nezávislosti chybění: %s' % ', '.join('%s p = %s' % (k, cz_p(p)) for k, p in vys['p'].items()))
+    print('    podíl chybějících podle hráče: %s %.0f %% … %s %.0f %%' % (*vys['hrac_min'], *vys['hrac_max']))
+    print('    validace imputace (skrytá souřadnice v úplných datech): %s'
+          % '; '.join('chybí %s → chyba vzdálenosti %.1f m, r = %.2f' % (k, v['mae_m'], v['r'])
+                      for k, v in vys['validace'].items()))
+    return vys
+
+
+def krok7_robustnost(op, vse_all, sh):
+    """Platí hlavní závěry i (a) se shlukovanými chybami, (b) bez Barkleyho, (c) se všemi střelami
+    po vícenásobné imputaci polohy? Navíc konverze typů pozic po imputaci a góly vs. xG na všech
+    střelách (k tomu poloha potřeba není)."""
+    print('\n[R] Robustnost: shlukované SE, bez Barkleyho, vícenásobná imputace (M = %d)' % rb.M_IMPUTACI)
+    vse_op = vse_all[vse_all.situation != 'Penalty'].copy()
+    # jediná střela „jinou částí těla“ by v modelu tvořila vlastní kategorii
+    vse_op['shotType'] = vse_op.shotType.replace({'Other': 'Unknown'})
+    sady = [priprav(s) for s in rb.imputuj(vse_op)]
+
+    klic = {'dist_m': 'vzdálenost (+1 m)', 'uhel_10': 'úhel (+10°)', 'typ_Head': 'hlava (vs. pravá noha)'}
+    varianty = rb.srovnani_variant(op, sady, _navrh, klic)
+    print(varianty[['varianta', 'efekt', 'pomer', 'IS_low', 'IS_high', 'p', 'n', 'goly']].round(3).to_string())
+
+    # Konverze typů pozic po imputaci: imputované střely k nejbližšímu středu shluku.
+    stredy = sh['stredy']
+    konv = []
+    for s in sady:
+        Z = sh['skaler'].transform(s[GEOMETRIE])
+        d2 = ((Z[:, None, :] - stredy.to_numpy()[None, :, :]) ** 2).sum(axis=2)
+        stit = stredy.index.to_numpy()[d2.argmin(axis=1)]
+        konv.append(s.groupby(stit).goal.agg(['size', 'sum', 'mean']))
+    k = pd.concat(konv).groupby(level=0).mean()
+    k = k.reindex(sh['tabulka'].index)
+    k.columns = ['strel', 'golu', 'konverze']
+    k['konverze_pct'] = 100 * k.konverze
+    print('    konverze typů pozic – všechny střely po imputaci (průměr přes M):')
+    print(k[['strel', 'golu', 'konverze_pct']].round(1).to_string())
+
+    # Góly vs. xG podle kategorií na všech střelách (offset logit xG).
+    def navrh_kat(d):
+        return _navrh(d.assign(dist_m=0.0, angle_deg=0.0)).drop(columns=['dist_m', 'uhel_10'])
+
+    vse_op['akce'] = vse_op.lastAction.where(vse_op.lastAction.isin(AKCE_HLAVNI), 'Other')
+    kal, n_kal, g_kal, xg_kal = rb.kalibrace_xg(vse_op, navrh_kat)
+    kal.index = [POPISY_EFEKTU.get(i, i) for i in kal.index]
+    kal['p_holm'] = multipletests(kal.p, method='holm')[1]
+    print('    góly vs. xG podle kategorií (všech %d střel, %d gólů, xG %.1f):' % (n_kal, g_kal, xg_kal))
+    print(kal.round(3).to_string())
+    akce_vse = vse_op.groupby('akce').agg(pocet=('goal', 'size'), goly=('goal', 'sum'), xG_sum=('xG', 'sum'))
+    return {'varianty': varianty, 'konverze_pozic_mi': k, 'kalibrace': kal, 'n_vse': n_kal, 'goly_vse': g_kal,
+            'xg_vse': xg_kal, 'akce_vse': akce_vse}
+
+
+def citlivost_jadra(op, sirky=(3.0, H_MAPA)):
+    """Mapy se kreslí s h = 8 m, validace preferuje 3 m. Změní se závěr? Porovnáme plochu s xG ≥ 0,10
+    a s xG ≥ 0,05 pro každý typ zakončení při obou šířkách."""
+    xx, yy = mrizka(krok=KROK_MAPA)
+    vys = {}
+    for typ in ['Vse'] + TYPY_ZAKONCENI:
+        s = op if typ == 'Vse' else op[op.shotType == typ]
+        for h in sirky:
+            z, _, _ = nw_plocha(s.x_m, s.y_m, s.xG, xx, yy, h)
+            z[jadrova_masa(s.x_m, s.y_m, xx, yy, h) < MIN_MASA_MAPA] = np.nan
+            vys[(typ, h)] = _plochy_nad_prahem(z, KROK_MAPA)
+    print('\n[11] Citlivost map na šířku jádra (plocha s xG ≥ 0,10 v m²):')
+    for typ in ['Vse'] + TYPY_ZAKONCENI:
+        print('    %-18s %s' % (NAZVY_TYPU[typ], ' | '.join('h = %.0f m: %5.0f' % (h, vys[(typ, h)][0.10])
+                                                         for h in sirky)))
     return vys
 
 
@@ -834,13 +944,15 @@ if __name__ == '__main__':
           % (len(vse), len(op), int(vse.goal.sum())))
     print('=' * 96)
 
-    v = {'chybi': chybejici_souradnice()}
+    vse_all = nacti_vse_strely()
+    v = {'chybi': chybejici_souradnice(vse_all)}
     v['diag'] = krok1_diagnostika(op)
     v['struktura'] = krok2_struktura(op)
     v['shluky'] = krok3_shluky(op)
     v['zakonceni'] = krok4_zakonceni(op)
     v['modely'] = krok5_modely(op)
     v['strelci'] = krok6_strelci(op)
+    v['robustnost'] = krok7_robustnost(op, vse_all, v['shluky'])
     v['mapa'] = mapa_xg(op)
     v['rodil'] = mapa_rozdil(op)
     v['konverze'] = mapa_konverze(op)
@@ -849,11 +961,20 @@ if __name__ == '__main__':
     print('\n[10] Volba šířky jádra (leave-one-out MSE na datech bez penalt):')
     for h, mse in cv.items():
         print('    h = %2d m -> MSE = %.6f' % (h, mse))
+    v['citlivost_h'] = citlivost_jadra(op)
 
     from doporuceni_text import napis_doporuceni
     napis_doporuceni(vse, op, v, SOUBOR_DOPORUCENI, cv=cv)
 
+    # Grafy a souhrnná čísla pro prezentaci (kody/vytvor_prezentaci.py nic neopisuje ručně).
+    import grafy
+    soubory_grafu = grafy.vsechny(op, v, VYSTUPY_DIR)
+    import json
+    with open(VYSTUPY_DIR / 'vysledky.json', 'w', encoding='utf-8') as f:
+        json.dump(grafy.souhrn(vse, op, v), f, ensure_ascii=False, indent=1)
+
     print('\n' + '=' * 96)
     print('Hotovo za %.0f s. Výstupy:' % (time.time() - t0))
-    for soubor in (SOUBOR_DOPORUCENI, SOUBOR_MAPA, SOUBOR_RODIL, SOUBOR_KONVERZE):
+    for soubor in [SOUBOR_DOPORUCENI, SOUBOR_MAPA, SOUBOR_RODIL, SOUBOR_KONVERZE,
+                   VYSTUPY_DIR / 'vysledky.json'] + soubory_grafu:
         print('  %s' % soubor)

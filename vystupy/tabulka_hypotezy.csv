@@ -1,8 +1,0 @@
-Metoda,Nulová hypotéza,Statistika,p-hodnota,Rozhodnutí
-Shapiro-Wilk (dist_m),Vzdálenost dist_m má normální rozdělení,W = 0.9833,< 0.001,ZAMÍTÁME H0
-Levene (dist_m),Rozptyly vzdálenosti jsou mezi skupinami shodné,L = 14.860,< 0.001,ZAMÍTÁME H0
-"Spearman (dist_m, xG)",Korelace mezi vzdáleností a xG je nulová,r = -0.740,< 0.001,ZAMÍTÁME H0
-Welch ANOVA (dist_m),Střední vzdálenosti střel jsou shodné,F = 176.9,< 0.001,ZAMÍTÁME H0
-MANOVA,"Vektory [dist, úhel] jsou shodné",Pillai = 0.185,< 0.001,ZAMÍTÁME H0
-Bartlett test PCA,Korelační matice je jednotková,χ² = 1370.6,< 0.001,ZAMÍTÁME H0
-Logit LLR,Všechny koeficienty modelu jsou nulové,χ² = 69.7,< 0.001,ZAMÍTÁME H0
