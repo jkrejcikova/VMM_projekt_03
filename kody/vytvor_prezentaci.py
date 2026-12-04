@@ -433,7 +433,7 @@ zahlavi(s14, 'Logistická regrese: Sigmoidální S-křivka pravděpodobnosti gó
         'Nelineární model šance na gól se skutečnými body, multikolinearita VIF a diskriminace AUC (VMM-4 / VMM-5)')
 vloz_obri_graf(s14, '07b_logisticka_krivka.png')
 spodni_box_hypoteza_zaver(s14,
-    'Globální LLR test: χ² = 69.7, p < 0.001 -> H₀ ZAMÍTNUTA | AUC modelu = 0.776 vs. xG AUC = 0.746 | Všechny VIF < 5.0',
+    'Globální LLR test: χ² = 69.7, p < 0.001 -> H₀ ZAMÍTNUTA | AUC modelu = 0.776 (na trénovacích datech) vs. xG AUC = 0.746 | Všechny VIF < 5.0',
     'Vzdálenost je klíčovým negativním prediktorem (OR = 0.918 na metr, p = 0.016). S-křivka dokládá nelineární propad: šance klesá z ~25 % na 10 m pod 3 % na 25 m. Náš model dosahuje srovnatelné diskriminace s xG.',
     is_zamitnuto=True)
 cislo_slidu(s14, 14)
@@ -493,10 +493,10 @@ for i, radek in enumerate(tabulka_hyp_data):
 
 # Dolní část: 4 doporučení pro trenéry ve 2 sloupcích
 doporuceni = [
-    ('1. Priorita zakončení z vápna', 'Střelba z malého vápna (< 10 m) má konverzi 36,4 % oproti 4,0 % z dálky; klíčem je trpělivá finální příprava pozice.'),
-    ('2. Maximalizace střeleckého úhlu', 'Větší střelecký úhel zvyšuje xG i při stejné vzdálenosti (r_p = +0.155); útočníci mají preferovat zakončení z centrální osy.'),
-    ('3. Specifický nácvik hlaviček', 'Hlavičky vznikají z těsné blízkosti (průměr 10 m), ale z těžších pozic; centry musí cíleně směřovat do zóny malého vápna.'),
-    ('4. Taktická eliminace střel z dálky', 'Pokusy ze vzdálenosti > 20 m mají konverzi pod 4 %; v tréninku je nutné nahradit ukvapenou střelbu hledáním průnikové přihrávky.'),
+    ('1. Střílet zblízka, ne z dálky', '66 % střel padá zpoza vápna (konverze 4 %), jen 12 % do 11 m (konverze 24–50 %). Pod 10 % šance klesá model kolem 16 m.'),
+    ('2. Širší úhel při stejné vzdálenosti', 'V pásmu 8–16,5 m konverze 8 % při úhlu do 15° vs. 15 % nad 25°; +10° úhlu = poměr šancí 1,39× (p = 0,022).'),
+    ('3. Kde to jde, nohou místo hlavy', 'Ze stejné vzdálenosti má hlavička jen 0,27–0,44 hodnoty (xG) střely nohou. Konverze hlav (48 pokusů) sama průkazná není.'),
+    ('4. Centr a dorážka = nejlepší šance', 'Průměrné xG po centru 0,15 a po dorážce 0,22 vs. 0,06 po běžné přihrávce. Vysoká konverze z rohů je spíš šťastná série (xG 0,07).'),
 ]
 
 for idx_d, (titul_d, text_d) in enumerate(doporuceni):

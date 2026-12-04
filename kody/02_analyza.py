@@ -1,88 +1,178 @@
 # -*- coding: utf-8 -*-
 """
 Semestrální projekt VMM – Střelecká úspěšnost (střely z fotbalových lig)
-Skript 2: Vícerozměrná statistická analýza a vizualizace
-"""
+Skript 2: Vícerozměrná statistická analýza → DOPORUČENÍ PRO TRENÉRY
 
-import os
+Výstupy skriptu (sjednoceny do jednoho dokumentu + jeho grafické přílohy):
+  vystupy/doporuceni_pro_trenery.md  – sada doporučení pro trenérskou praxi; ke každému
+                                       doporučení je doklad z dat, konkrétní cvičení a priorita.
+  vystupy/mapy_xg_zakonceni.png      – mapa útočné poloviny s izoliniemi průměrného xG
+                                       podle typu zakončení (pravá / levá / hlava).
+  vystupy/mapy_konverze_vs_xg.png    – mapa rozdílu skutečné konverze a xG (góly − xG) podle typu
+                                       zakončení; kde se dává víc/méně gólů, než čeká model.
+  vystupy/mapy_xg_rozdil.png         – mapa párového rozdílu xG (pravá − levá, pravá − hlava,
+                                       levá − hlava ve stejném místě), maskováno podle významnosti.
+
+Metodika – každý krok je vícerozměrná metoda a vede ke konkrétnímu doporučení
+(vše na hře bez penalt; poloha střely = vzdálenost, úhel, boční odchylka od osy):
+  [1] Diagnostika rozdělení (Shapiro-Wilk, Henze-Zirkler, Mahalanobis D², Levene)
+      → zdůvodňuje robustní metody v dalších krocích.
+  [2] Struktura polohy (Spearman, parciální korelace, PCA, faktorová analýza s Varimax,
+      logit gólu na faktorových skórech) → doporučení „úhel / hra na osu“.
+  [3] Shlukování pozic (Ward, kontrola K-means, χ²) + logit gól ~ vzdálenost
+      → doporučení „výběr pozice“ a tabulka střílet / přihrát.
+  [4] Typ zakončení (Boxův M, MANOVA, Welch ANOVA, Games-Howell, χ²) → doporučení „hlava“.
+  [5] Vícerozměrné modely (logistická regrese gólu, regrese logitu xG, křížově validované AUC)
+      → doporučení „centr a dorážka“, „standardky“, „co sledovat“.
+  [6] Střelci (Kruskal-Wallis) → individuální zpětná vazba.
+  [7–9] Mapy (jádrové vyhlazení) → názorné podklady k doporučením.
+
+Spuštění:
+    python kody/02_analyza.py
+"""
+import sys
+import time
 import warnings
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / 'sondy'))
+sys.path.insert(0, str(ROOT))
 
 import matplotlib
 
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
-import seaborn as sns
-from mplsoccer import Pitch, VerticalPitch
+from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+from mplsoccer import Pitch
 
 from scipy import stats
-from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+from scipy.cluster.hierarchy import linkage, fcluster
 import pingouin as pg
 
 import statsmodels.api as sm
 from statsmodels.multivariate.manova import MANOVA
-from statsmodels.stats.multicomp import pairwise_tukeyhsd
-from statsmodels.stats.outliers_influence import variance_inflation_factor
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA, FactorAnalysis
 from sklearn.cluster import KMeans
-from sklearn.metrics import roc_curve, auc, silhouette_score
+from sklearn.metrics import adjusted_rand_score, roc_auc_score, silhouette_score
+from sklearn.model_selection import RepeatedStratifiedKFold
+
+from pomucky import DATA, TYPY_ZAKONCENI, agregat, jadrova_masa, logit_p, mrizka, nacti, nw_plocha, wilson
 
 warnings.filterwarnings('ignore')
 
-# Nastavení cest a grafiky
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DATA_PATH = os.path.join(BASE_DIR, 'data', 'clean_shots.csv')
-VYSTUPY_DIR = os.path.join(BASE_DIR, 'vystupy')
-os.makedirs(VYSTUPY_DIR, exist_ok=True)
+VYSTUPY_DIR = ROOT.parent / 'vystupy'
+VYSTUPY_DIR.mkdir(exist_ok=True)
+SOUBOR_DOPORUCENI = VYSTUPY_DIR / 'doporuceni_pro_trenery.md'
+SOUBOR_MAPA = VYSTUPY_DIR / 'mapy_xg_zakonceni.png'
+SOUBOR_RODIL = VYSTUPY_DIR / 'mapy_xg_rozdil.png'
+SOUBOR_KONVERZE = VYSTUPY_DIR / 'mapy_konverze_vs_xg.png'
+
+# Geometrie: v datech je branka v x = 105 m, y = 34 m (hřiště 105 x 68 m).
+BRANKA_X, BRANKA_Y = 105.0, 34.0
+
+# Vyhlazení map: šířka jádra. Leave-one-out CV preferuje jemnější plochu (vid tisk pri spusteni),
+# pro citelnost najevo se volí hrubší; tento kompromis je popsán v príloze dokumentu.
+H_MAPA = 8.0
+H_RODIL = 6.0
+KROK_MAPA = 0.75
+KROK_RODIL = 1.0
+# Opora v datech = jádrová masa (součet nenormovaných vah v okolí bodu), NE Kishovo n_eff:
+# n_eff je vůči měřítku vah invariantní, takže vycházelo vysoké i 30 m od nejbližší střely
+# a mapa hlavy se kreslila přes celou půlku hřiště jako čistá extrapolace.
+MIN_MASA_MAPA = 2.0
+MIN_MASA_RODIL_SKUPINA = 2.0
+# Párové srovnání v mapě rozdílu: (A, B) -> rozdíl A − B.
+PARY_ZAKONCENI = [('RightFoot', 'LeftFoot'), ('RightFoot', 'Head'), ('LeftFoot', 'Head')]
+# Mapa konverze vs. xG: gól je binární (0/1), proto širší jádro a vyšší požadovaná opora v datech.
+H_KONVERZE = 8.0
+KROK_KONVERZE = 1.0
+MIN_MASA_KONVERZE = 5.0
+# Průkaznost se testuje jen tam, kde model v okolí čeká aspoň tolik gólů (Σ w·xG); u vzácných
+# jevů normální aproximace selhává – jeden gól z 38 m s xG 0,02 by jinak vyrobil „průkaznou“ oblast.
+MIN_OCEK_GOLY_KONVERZE = 1.0
+
+# Poloha střely: tři souřadnice, se kterými pracují kroky 1–4.
+GEOMETRIE = ['dist_m', 'angle_deg', 'y_dev']
+K_SHLUKU = 4
+MIN_STREL_HRAC = 8
+# Akce před střelou s dost střelami pro model; ostatní se slučují do „Other“.
+AKCE_HLAVNI = ['Pass', 'Cross', 'TakeOn', 'Rebound', 'Aerial', 'Chipped']
+POPISY_EFEKTU = {
+    'dist_m': 'vzdálenost (+1 m)', 'uhel_10': 'úhel (+10°)',
+    'typ_Head': 'hlava (vs. pravá noha)', 'typ_LeftFoot': 'levá noha (vs. pravá)',
+    'typ_Unknown': 'zakončení neznámé (vs. pravá noha)',
+    'akce_Cross': 'centr (vs. přihrávka)', 'akce_TakeOn': 'klička (vs. přihrávka)',
+    'akce_Rebound': 'dorážka (vs. přihrávka)', 'akce_Aerial': 'souboj ve vzduchu (vs. přihrávka)',
+    'akce_Chipped': 'přihrávka lobem (vs. přihrávka)', 'akce_Other': 'jiná akce (vs. přihrávka)',
+    'sit_FromCorner': 'po rohu (vs. otevřená hra)', 'sit_SetPiece': 'standardka (vs. otevřená hra)',
+    'sit_DirectFreekick': 'přímý kop (vs. otevřená hra)',
+}
+
+NAZVY_TYPU = {'Vse': 'Všechna zakončení', 'RightFoot': 'Pravá noha', 'LeftFoot': 'Levá noha',
+              'Head': 'Hlava', 'Unknown': 'Neznámé'}
+BARVY_SEKVENCE = ['#F2F7FB', '#C3DAEB', '#84B0D3', '#4A87BC', '#1F6BA4', '#0D4A78', '#062F50']
 
 plt.rcParams.update({
-    'font.size': 14,
-    'axes.labelsize': 15,
-    'axes.titlesize': 16,
-    'xtick.labelsize': 13,
-    'ytick.labelsize': 13,
-    'legend.fontsize': 12,
-    'figure.titlesize': 17,
-    'figure.facecolor': '#FFFFFF',
-    'axes.facecolor': '#FFFFFF',
-    'figure.dpi': 300,
-    'savefig.dpi': 300,
-    'savefig.bbox': 'tight',
+    'font.size': 12, 'axes.labelsize': 13, 'axes.titlesize': 14, 'xtick.labelsize': 11,
+    'ytick.labelsize': 11, 'legend.fontsize': 11, 'figure.titlesize': 15,
+    'figure.facecolor': '#FFFFFF', 'axes.facecolor': '#FFFFFF', 'savefig.dpi': 220,
 })
-sns.set_theme(style='white', palette='tab10')
 
 
+# --------------------------------------------------------------------------------------------
 # Pomocné funkce
-def uloz_graf(nazev_souboru):
-    cesta = os.path.join(VYSTUPY_DIR, nazev_souboru)
-    plt.savefig(cesta, dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f'Uloženo: {nazev_souboru}')
+# --------------------------------------------------------------------------------------------
+def cz(hodnota, mista=1):
+    """Český zápis čísla (desetinná čárka); prázdné hodnoty vrátí pomlčku."""
+    try:
+        if hodnota is None or (isinstance(hodnota, float) and not np.isfinite(hodnota)):
+            return '—'
+        if isinstance(hodnota, (int, np.integer)) and mista == 0:
+            return '{:,}'.format(int(hodnota)).replace(',', ' ')
+        return ('{:,.%df}' % mista).format(float(hodnota)).replace(',', ' ').replace('.', ',')
+    except (TypeError, ValueError):
+        return str(hodnota)
 
 
-def nakresli_hriste(ax):
-    pitch = Pitch(
-        pitch_type='custom', pitch_color='grass', line_color='white',
-        stripe_color='#c2d59d', stripe=True, pitch_length=105,
-        pitch_width=68, linewidth=1.5, goal_type='line'
-    )
-    pitch.draw(ax=ax)
-    return pitch
+def cz_p(p_hodnota):
+    if p_hodnota is None or not np.isfinite(p_hodnota):
+        return '—'
+    return '< 0,001' if p_hodnota < 0.001 else cz(p_hodnota, 3)
 
 
-def formatuj_p(p_val):
-    return '< 0.001' if p_val < 0.001 else f'{p_val:.4f}'
+def vyznam(p_hodnota, prah=0.05):
+    return 'statisticky významný' if p_hodnota < prah else 'statisticky nevýznamný'
 
 
-def rozhodni_h0(p_val, alpha=0.05):
-    return 'ZAMÍTÁME H0' if p_val < alpha else 'NEZAMÍTÁME H0'
+def rozhodni_h0(p_hodnota, alpha=0.05):
+    return 'ZAMÍTÁME H0' if p_hodnota < alpha else 'NEZAMÍTÁME H0'
+
+
+def md_tabulka(df, index_nazev=None):
+    """Markdown tabulka z DataFrame (české čárky, zaokrouhleno na 2–3 místa)."""
+    tab = df.copy()
+    if index_nazev is not None:
+        tab = tab.reset_index().rename(columns={'index': index_nazev})
+    for sloupec in tab.columns:
+        if pd.api.types.is_float_dtype(tab[sloupec]):
+            tab[sloupec] = tab[sloupec].map(lambda x: '—' if pd.isna(x) else cz(x, 3))
+        else:
+            tab[sloupec] = tab[sloupec].map(lambda x: '—' if pd.isna(x) else str(x))
+    hlavicky = list(tab.columns)
+    radky = ['| ' + ' | '.join(hlavicky) + ' |', '|' + '|'.join([' :-- '] * len(hlavicky)) + '|']
+    for _, r in tab.iterrows():
+        radky.append('| ' + ' | '.join(r.tolist()) + ' |')
+    return '\n'.join(radky)
 
 
 def vypocti_kmo(data_df):
+    """Kaiserova-Meyerova-Olkinova míra vzorkové adekvátnosti."""
     corr = np.array(data_df.corr().values, copy=True)
     inv_corr = np.linalg.pinv(corr)
     A = np.zeros_like(corr)
@@ -92,510 +182,678 @@ def vypocti_kmo(data_df):
     np.fill_diagonal(A, 0)
     np.fill_diagonal(corr, 0)
     num = np.sum(corr ** 2)
-    denom = num + np.sum(A ** 2)
-    return float(num / denom)
-
-
-# 1. Průzkumná analýza (EDA) a prostorové mapy
-def eda_a_prostorova_mapa(df):
-    print('\nZpracovávám EDA a mapy střel...')
-
-    cols_desc = ['dist_m', 'angle_deg', 'xG', 'minute']
-    popis_df = df[cols_desc].describe().T[['count', 'mean', 'std', 'min', '25%', '50%', '75%', 'max']]
-    popis_df['IQR'] = popis_df['75%'] - popis_df['25%']
-    popis_df['Skew'] = df[cols_desc].skew()
-    popis_df['Kurtosis'] = df[cols_desc].kurt()
-    popis_df.to_csv(os.path.join(VYSTUPY_DIR, 'tabulka_popis.csv'))
-
-    no_goals = df[df['goal'] == 0]
-    goals = df[df['goal'] == 1]
-
-    # Prostorová mapa střel
-    fig, ax = plt.subplots(figsize=(13.5, 7.5))
-    nakresli_hriste(ax)
-    ax.scatter(no_goals['x_m'], no_goals['y_m'], c='#1f77b4', s=45, alpha=0.60,
-               edgecolors='none', label=f'Nezakončeno gólem (n = {len(no_goals)})', zorder=3)
-    ax.scatter(goals['x_m'], goals['y_m'], c='#d62728', s=90, alpha=0.90,
-               edgecolors='#800000', linewidths=1.2, label=f'Gól (n = {len(goals)})', zorder=4)
-    ax.set_title(f'Prostorová mapa střel (n = {len(df)}, gólů: {len(goals)})', fontsize=15,
-                 fontweight='bold', pad=12)
-    ax.legend(loc='upper left', frameon=True, framealpha=0.92, facecolor='white', edgecolor='#CCCCCC')
-    uloz_graf('01_mapa_strel.png')
-
-    # Histogram xG
-    fig, ax = plt.subplots(figsize=(9, 5.5))
-    sns.histplot(df['xG'], bins=30, kde=True, color='#1f77b4', ax=ax, edgecolor='white', alpha=0.75)
-    ax.axvline(df['xG'].mean(), color='#d62728', linestyle='--', linewidth=2,
-               label=f'Průměr xG = {df["xG"].mean():.3f}')
-    ax.axvline(df['xG'].median(), color='#2ca02c', linestyle='-', linewidth=2,
-               label=f'Medián xG = {df["xG"].median():.3f}')
-    ax.set_xlabel('Očekávané góly (xG)')
-    ax.set_ylabel('Počet střel')
-    ax.set_title('Distribuce metriky očekávaných gólů (xG)', fontsize=15, fontweight='bold')
-    ax.legend()
-    uloz_graf('01b_hist_xG.png')
-
-    # 2D KDE hustota střelby
-    pitch_half = VerticalPitch(
-        pitch_type='custom', pitch_color='grass', line_color='white',
-        stripe_color='#c2d59d', stripe=True, pitch_length=105,
-        pitch_width=68, half=True, linewidth=1.5, goal_type='line'
-    )
-    fig, axes = plt.subplots(1, 2, figsize=(15, 7.8))
-    pitch_half.draw(ax=axes[0])
-    pitch_half.draw(ax=axes[1])
-
-    cmap_no_goals = LinearSegmentedColormap.from_list('c_no_goals', [(0.40, 0.70, 0.90, 0.35), (0.15, 0.45, 0.75, 0.65),
-                                                                     (0.04, 0.18, 0.50, 0.92)], N=256)
-    cmap_goals = LinearSegmentedColormap.from_list('c_goals', [(1.0, 0.88, 0.20, 0.45), (1.0, 0.50, 0.05, 0.70),
-                                                               (0.85, 0.08, 0.08, 0.92)], N=256)
-
-    pitch_half.kdeplot(no_goals['x_m'], no_goals['y_m'], ax=axes[0], cmap=cmap_no_goals, fill=True, levels=14,
-                       thresh=0.03, zorder=2)
-    axes[0].set_title(
-        f'Neproměněné střely (n = {len(no_goals)})\nMedián vzdálenosti: {no_goals["dist_m"].median():.1f} m',
-        fontsize=13.5, fontweight='bold', pad=10)
-
-    pitch_half.kdeplot(goals['x_m'], goals['y_m'], ax=axes[1], cmap=cmap_goals, fill=True, levels=14, thresh=0.03,
-                       zorder=2)
-    axes[1].set_title(f'Vstřelené góly (n = {len(goals)})\nMedián vzdálenosti: {goals["dist_m"].median():.1f} m',
-                      fontsize=13.5, fontweight='bold', pad=10)
-
-    fig.suptitle('Srovnání 2D prostorové hustoty střelby (KDE)', fontsize=15, fontweight='bold', y=0.99)
-    plt.tight_layout()
-    uloz_graf('01c_kde_hriste.png')
-
-
-# 2. Diagnostika normality a rozptylů
-def analyzuj_normalitu(df):
-    print('\nTestování normality a rozptylů...')
-
-    sw_vysledky = {}
-    for col in ['dist_m', 'xG', 'angle_deg']:
-        data_col = df[col].dropna()
-        W_val, p_val = stats.shapiro(data_col)
-        sw_vysledky[col] = {'W': W_val, 'p': p_val, 'verdikt': rozhodni_h0(p_val)}
-
-    skupiny_st = [grp['dist_m'].values for _, grp in df.groupby('shotType') if len(grp) > 10]
-    L_stat, L_p = stats.levene(*skupiny_st, center='median')
-
-    # Histogram a Q-Q probplot dist_m
-    fig, (ax_h, ax_q) = plt.subplots(1, 2, figsize=(14.2, 5.8))
-    dist_data = df['dist_m'].dropna()
-    mu_d, std_d = dist_data.mean(), dist_data.std()
-
-    ax_h.hist(dist_data, bins=28, density=True, color='#1f77b4', edgecolor='white', alpha=0.75, label='Empirická data')
-    x_axis = np.linspace(dist_data.min(), dist_data.max(), 300)
-    ax_h.plot(x_axis, stats.norm.pdf(x_axis, mu_d, std_d), 'r-', linewidth=2.5, label='Normální křivka')
-    ax_h.set_xlabel('Vzdálenost od branky (m)')
-    ax_h.set_ylabel('Hustota pravděpodobnosti')
-    ax_h.set_title('Histogram vzdálenosti střel')
-    ax_h.legend(loc='upper right')
-
-    w_d, p_d = sw_vysledky['dist_m']['W'], sw_vysledky['dist_m']['p']
-    ax_h.text(0.04, 0.94, f'Shapiro-Wilk: p = {formatuj_p(p_d)}', transform=ax_h.transAxes, fontsize=12,
-              fontweight='bold', bbox=dict(boxstyle='round', fc='#FDF2F2', ec='#F5C6CB'))
-
-    stats.probplot(dist_data, dist='norm', plot=ax_q)
-    ax_q.get_lines()[0].set_markerfacecolor('#1f77b4')
-    ax_q.get_lines()[0].set_markeredgecolor('none')
-    ax_q.get_lines()[0].set_alpha(0.65)
-    ax_q.get_lines()[1].set_color('#d62728')
-    ax_q.get_lines()[1].set_linewidth(2.2)
-    ax_q.set_title('Normální Q-Q graf (dist_m)')
-    ax_q.set_xlabel('Teoretické kvantily')
-    ax_q.set_ylabel('Empirické kvantily')
-
-    ax_q.text(0.04, 0.94, f'Leveneho test: p = {formatuj_p(L_p)}', transform=ax_q.transAxes, fontsize=12,
-              fontweight='bold', bbox=dict(boxstyle='round', fc='#FDF2F2', ec='#F5C6CB'))
-    plt.tight_layout()
-    uloz_graf('02_normalita_histogramy_qq.png')
-
-    # Vícerozměrná normalita
-    mv_vars = ['dist_m', 'angle_deg', 'xG']
-    X_mv = df[mv_vars].values
-    n_mv, p_mv = X_mv.shape
-    mu_mv = np.mean(X_mv, axis=0)
-    cov_mv = np.cov(X_mv, rowvar=False)
-    cov_inv = np.linalg.pinv(cov_mv)
-
-    diff = X_mv - mu_mv
-    d2_mahal = np.sum(diff @ cov_inv * diff, axis=1)
-    d2_sorted = np.sort(d2_mahal)
-    chi2_quantiles = stats.chi2.ppf((np.arange(1, n_mv + 1) - 0.5) / n_mv, df=p_mv)
-
-    hz_res = pg.multivariate_normality(df[mv_vars])
-    hz_stat = float(hz_res.hz)
-    hz_p = float(hz_res.pval)
-
-    fig, (ax_qq_mv, ax_hist_mv) = plt.subplots(1, 2, figsize=(14.2, 5.8))
-    ax_qq_mv.scatter(chi2_quantiles, d2_sorted, color='#1f77b4', s=30, alpha=0.70, edgecolors='none')
-    max_val = max(chi2_quantiles.max(), d2_sorted.max()) * 1.05
-    ax_qq_mv.plot([0, max_val], [0, max_val], 'r--', linewidth=2.4)
-    ax_qq_mv.set_xlim(0, chi2_quantiles.max() * 1.05)
-    ax_qq_mv.set_ylim(0, d2_sorted.max() * 1.05)
-    ax_qq_mv.set_xlabel(f'Teoretické kvantily χ²(df = {p_mv})')
-    ax_qq_mv.set_ylabel('Uspořádané Mahalanobisovy vzdálenosti D²')
-    ax_qq_mv.set_title('Chí-kvadrát Q-Q graf (D²)')
-
-    crit_95 = stats.chi2.ppf(0.95, df=p_mv)
-    crit_99 = stats.chi2.ppf(0.99, df=p_mv)
-
-    ax_hist_mv.hist(d2_mahal, bins=30, density=True, color='#1f77b4', edgecolor='white', alpha=0.75)
-    x_grid = np.linspace(0.1, max(d2_mahal), 300)
-    ax_hist_mv.plot(x_grid, stats.chi2.pdf(x_grid, df=p_mv), 'r-', linewidth=2.5)
-    ax_hist_mv.axvline(crit_95, color='#ff7f0e', linestyle=':', linewidth=2, label=f'95% práh')
-    ax_hist_mv.axvline(crit_99, color='#d62728', linestyle='--', linewidth=2, label=f'99% práh')
-    ax_hist_mv.set_xlabel('Mahalanobisova vzdálenost D²')
-    ax_hist_mv.set_title('Detekce vícerozměrných odlehlých hodnot')
-    ax_hist_mv.legend(loc='upper right')
-
-    plt.tight_layout()
-    uloz_graf('02b_mahal_chisq_qq.png')
-
-    return {'sw': sw_vysledky, 'L_stat': L_stat, 'L_p': L_p, 'hz_stat': hz_stat, 'hz_p': hz_p}
-
-
-# 3. Korelační analýza
-def analyzuj_korelace(df):
-    print('\nPočítám korelační matice a parciální korelace...')
-
-    df_k = df.copy()
-    df_k['y_dev'] = np.abs(df_k['y_m'] - 34.0)
-    corr_vars = ['dist_m', 'angle_deg', 'y_dev', 'xG', 'minute']
-    spearman_mat = df_k[corr_vars].corr(method='spearman')
-
-    r_sp, p_sp = stats.spearmanr(df_k['xG'], df_k['dist_m'])
-    part_corr = pg.partial_corr(data=df_k, x='xG', y='angle_deg', covar='dist_m', method='spearman')
-    r_part = float(part_corr.iloc[0]['r'])
-    p_col = [c for c in part_corr.columns if 'p' in c.lower() and ('val' in c.lower() or 'unc' in c.lower())][0]
-    p_part = float(part_corr.iloc[0][p_col])
-
-    # Korelační heatmapa
-    fig, ax = plt.subplots(figsize=(10, 7.2))
-    sns.heatmap(spearman_mat, annot=True, fmt='.2f', cmap='RdBu_r', vmin=-1, vmax=1, center=0, square=True, ax=ax,
-                annot_kws={'size': 14, 'weight': 'bold'})
-    ax.set_title(f'Spearmanova korelační matice', fontsize=14, fontweight='bold', pad=12)
-    plt.tight_layout()
-    uloz_graf('03_korelacni_heatmapa.png')
-
-    # Pair-plot klíčových proměnných
-    pp_data = df[['dist_m', 'angle_deg', 'xG', 'goal']].copy()
-    pp_data['Výsledek'] = pp_data['goal'].map({1: 'Gól (1)', 0: 'Bez gólu (0)'})
-    g_pair = sns.pairplot(pp_data, vars=['dist_m', 'angle_deg', 'xG'], hue='Výsledek',
-                          palette={'Gól (1)': '#d62728', 'Bez gólu (0)': '#1f77b4'}, height=2.4, aspect=1.3,
-                          plot_kws={'alpha': 0.60, 's': 32, 'edgecolor': 'none'},
-                          diag_kws={'fill': True, 'alpha': 0.45})
-    g_pair.savefig(os.path.join(VYSTUPY_DIR, '03b_pairplot.png'), dpi=300, bbox_inches='tight')
-    plt.close(g_pair.figure)
-    print('Uloženo: 03b_pairplot.png')
-
-    return {'r_sp': r_sp, 'p_sp': p_sp, 'r_part': r_part, 'p_part': p_part}
-
-
-# 4. Welch ANOVA a MANOVA
-def analyzuj_anova_manova(df):
-    print('\nTestuji rozdíly typu zakončení (ANOVA, Kruskal, MANOVA)...')
-
-    main_shots = ['RightFoot', 'LeftFoot', 'Head']
-    df_shots = df[df['shotType'].isin(main_shots)].copy()
-
-    # Welchova ANOVA a Kruskal-Wallis
-    welch_dist = pg.welch_anova(data=df_shots, dv='dist_m', between='shotType')
-    F_welch_d = float(welch_dist.iloc[0]['F'])
-    p_welch_d = float(welch_dist.iloc[0]['p_unc'] if 'p_unc' in welch_dist.columns else welch_dist.iloc[0]['p-unc'])
-
-    welch_ang = pg.welch_anova(data=df_shots, dv='angle_deg', between='shotType')
-    F_welch_a = float(welch_ang.iloc[0]['F'])
-    p_welch_a = float(welch_ang.iloc[0]['p_unc'] if 'p_unc' in welch_ang.columns else welch_ang.iloc[0]['p-unc'])
-
-    kw_res = pg.kruskal(data=df_shots, dv='dist_m', between='shotType')
-    H_kw = float(kw_res.iloc[0]['H'])
-    p_kw = float(kw_res.iloc[0]['p_unc'] if 'p_unc' in kw_res.columns else kw_res.iloc[0]['p-unc'])
-
-    # Boxploty
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.8))
-    sns.boxplot(data=df_shots, x='shotType', y='dist_m', order=main_shots, ax=ax1, palette='Set2')
-    ax1.set_title('Vzdálenost střely dle zakončení', fontweight='bold')
-    sns.boxplot(data=df_shots, x='shotType', y='angle_deg', order=main_shots, ax=ax2, palette='Set2')
-    ax2.set_title('Střelecký úhel dle zakončení', fontweight='bold')
-    plt.tight_layout()
-    uloz_graf('04_boxploty_shottype.png')
-
-    # Boxův M test a MANOVA
-    box_m_res = pg.box_m(df_shots, dvs=['dist_m', 'angle_deg', 'xG'], group='shotType')
-    box_chi2 = float(box_m_res.iloc[0]['Chi2'])
-    box_p = float(box_m_res.iloc[0]['pval'] if 'pval' in box_m_res.columns else box_m_res.iloc[0]['p-val'])
-
-    manova = MANOVA.from_formula('dist_m + angle_deg ~ shotType', data=df_shots)
-    manova_res = manova.mv_test()
-    wilks_val = manova_res.results['shotType']['stat'].loc["Wilks' lambda", 'Value']
-    wilks_p = manova_res.results['shotType']['stat'].loc["Wilks' lambda", 'Pr > F']
-    pillai_val = manova_res.results['shotType']['stat'].loc["Pillai's trace", 'Value']
-    pillai_p = manova_res.results['shotType']['stat'].loc["Pillai's trace", 'Pr > F']
-
-    # Tukey HSD
-    tukey_d = pairwise_tukeyhsd(df_shots['dist_m'], df_shots['shotType'], alpha=0.05)
-    tukey_a = pairwise_tukeyhsd(df_shots['angle_deg'], df_shots['shotType'], alpha=0.05)
-
-    fig, (ax_td, ax_ta) = plt.subplots(1, 2, figsize=(14.2, 5.8))
-    td_df = pd.DataFrame(tukey_d._results_table.data[1:], columns=tukey_d._results_table.data[0])
-    pairs_d = [f"{r['group1']} vs {r['group2']}" for _, r in td_df.iterrows()]
-    y_pos = np.arange(len(pairs_d))
-
-    ax_td.errorbar(td_df['meandiff'], y_pos,
-                   xerr=[td_df['meandiff'] - td_df['lower'], td_df['upper'] - td_df['meandiff']], fmt='o',
-                   color='#1f77b4', capsize=6, capthick=2)
-    ax_td.axvline(0, color='#d62728', linestyle='--')
-    ax_td.set_yticks(y_pos)
-    ax_td.set_yticklabels(pairs_d)
-    ax_td.set_title('Tukey HSD: Vzdálenost (m)', fontweight='bold')
-
-    ta_df = pd.DataFrame(tukey_a._results_table.data[1:], columns=tukey_a._results_table.data[0])
-    pairs_a = [f"{r['group1']} vs {r['group2']}" for _, r in ta_df.iterrows()]
-    ax_ta.errorbar(ta_df['meandiff'], y_pos,
-                   xerr=[ta_df['meandiff'] - ta_df['lower'], ta_df['upper'] - ta_df['meandiff']], fmt='o',
-                   color='#2ca02c', capsize=6, capthick=2)
-    ax_ta.axvline(0, color='#d62728', linestyle='--')
-    ax_ta.set_yticks(y_pos)
-    ax_ta.set_yticklabels(pairs_a)
-    ax_ta.set_title('Tukey HSD: Střelecký úhel (°)', fontweight='bold')
-
-    plt.tight_layout()
-    uloz_graf('04b_tukey_hsd.png')
-
-    return {'F_welch_d': F_welch_d, 'p_welch_d': p_welch_d, 'F_welch_a': F_welch_a, 'p_welch_a': p_welch_a,
-            'H_kw': H_kw, 'p_kw': p_kw, 'box_chi2': box_chi2, 'box_p': box_p,
-            'wilks_val': wilks_val, 'wilks_p': wilks_p, 'pillai_val': pillai_val, 'pillai_p': pillai_p}
-
-
-# 4b. Závislost xG na hráči
-def analyzuj_hrace(df):
-    print('\nAnalýza kvality šancí dle střelce...')
-
-    kw_p = pg.kruskal(data=df, dv='xG', between='player')
-    H_kw_p = float(kw_p.iloc[0]['H'])
-    p_kw_p = float(kw_p.iloc[0]['p_unc'] if 'p_unc' in kw_p.columns else kw_p.iloc[0]['p-unc'])
-
-    welch_p = pg.welch_anova(data=df, dv='xG', between='player')
-    F_welch_p = float(welch_p.iloc[0]['F'])
-    p_welch_p = float(welch_p.iloc[0]['p_unc'] if 'p_unc' in welch_p.columns else welch_p.iloc[0]['p-unc'])
-
-    player_order = df.groupby('player')['xG'].median().sort_values(ascending=False).index.tolist()
-    player_stats = df.groupby('player').agg(
-        n=('xG', 'count'), goals=('goal', 'sum'), median_xG=('xG', 'median'),
-        mean_xG=('xG', 'mean'), mean_dist=('dist_m', 'mean')
-    ).loc[player_order].reset_index()
-    player_stats['conversion_%'] = (player_stats['goals'] / player_stats['n']) * 100
-    player_stats.to_csv(os.path.join(VYSTUPY_DIR, 'tabulka_hraci_xG.csv'), index=False)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 7.5), gridspec_kw={'width_ratios': [1.3, 1.0]})
-    labels_with_n = [f'{p} (n={df[df["player"] == p].shape[0]})' for p in player_order]
-    sns.boxplot(data=df, y='player', x='xG', order=player_order, hue='player', palette='Blues_r', legend=False, ax=ax1,
-                showmeans=True)
-    ax1.set_yticks(range(len(player_order)))
-    ax1.set_yticklabels(labels_with_n, fontsize=12)
-    ax1.set_title(f'Distribuce xG dle hráčů', fontsize=13, fontweight='bold')
-
-    sc = ax2.scatter(player_stats['mean_dist'], player_stats['mean_xG'], s=player_stats['n'] * 4.5 + 80,
-                     c=player_stats['conversion_%'], cmap='YlOrRd', edgecolors='black')
-    cbar = plt.colorbar(sc, ax=ax2, shrink=0.85)
-    cbar.set_label('Gólová konverze střelce (%)')
-    for _, row in player_stats.iterrows():
-        ax2.annotate(row['player'], (row['mean_dist'], row['mean_xG']), textcoords='offset points', xytext=(8, 4),
-                     fontsize=10.5)
-    ax2.set_xlabel('Průměrná vzdálenost (m)')
-    ax2.set_ylabel('Průměrné xG')
-    ax2.set_title('Taktické pozice: Vzdálenost vs xG', fontsize=13, fontweight='bold')
-
-    plt.tight_layout()
-    uloz_graf('04c_hraci_xG_boxplot.png')
-
-    return {'H_kw_p': H_kw_p, 'p_kw_p': p_kw_p, 'F_welch_p': F_welch_p, 'p_welch_p': p_welch_p}
-
-
-# 5. PCA a faktorová analýza
-def analyzuj_pca_a_fa(df):
-    print('\nVýpočet PCA a Faktorové analýzy...')
-
-    df_pca = df.copy()
-    df_pca['y_dev'] = np.abs(df_pca['y_m'] - 34.0)
-    pca_vars = ['dist_m', 'angle_deg', 'y_dev', 'xG']
-
-    kmo_val = vypocti_kmo(df_pca[pca_vars])
-    R_mat = df_pca[pca_vars].corr().values
-    n_b, p_b = len(df_pca), len(pca_vars)
-    chi2_b = -(n_b - 1 - (2 * p_b + 5) / 6) * np.log(np.linalg.det(R_mat))
-    df_b = p_b * (p_b - 1) // 2
-    p_val_b = 1.0 - stats.chi2.cdf(chi2_b, df=df_b)
-
-    X_std = StandardScaler().fit_transform(df_pca[pca_vars])
-    pca = PCA()
-    X_pca = pca.fit_transform(X_std)
-    eigen_vals = pca.explained_variance_
-    var_ratio = pca.explained_variance_ratio_ * 100
-    cum_var = np.cumsum(var_ratio)
-
-    fig, (ax_scr, ax_bip) = plt.subplots(1, 2, figsize=(14.5, 6.2))
-    ax_scr.bar(range(1, len(eigen_vals) + 1), eigen_vals, color='#1f77b4', alpha=0.75)
-    ax_scr.plot(range(1, len(eigen_vals) + 1), eigen_vals, 'ro-', linewidth=2)
-    ax_scr.axhline(1.0, color='#d62728', linestyle='--')
-    ax_scr.set_title('Scree plot', fontweight='bold')
-
-    sc = ax_bip.scatter(X_pca[:, 0], X_pca[:, 1], c=df['goal'], cmap='RdBu_r', alpha=0.55, s=32)
-    plt.colorbar(sc, ax=ax_bip, shrink=0.85)
-    loadings_pca = pca.components_.T[:, :2]
-    scale_arrow = 2.5
-    for j, var in enumerate(pca_vars):
-        lx, ly = loadings_pca[j, 0] * scale_arrow, loadings_pca[j, 1] * scale_arrow
-        ax_bip.annotate('', xy=(lx, ly), xytext=(0, 0), arrowprops=dict(arrowstyle='->', color='#d62728', lw=2.2))
-        ax_bip.text(lx * 1.2, ly * 1.2, var, fontsize=12)
-    ax_bip.set_title('2D Biplot', fontweight='bold')
-    plt.tight_layout()
-    uloz_graf('05b_biplot_pca.png')
-
-    fa = FactorAnalysis(n_components=2, rotation='varimax', random_state=42)
-    fa.fit(X_std)
-    fa_loadings = pd.DataFrame(fa.components_.T, index=pca_vars, columns=['Faktor 1', 'Faktor 2'])
-    fig, ax = plt.subplots(figsize=(9.5, 5.8))
-    sns.heatmap(fa_loadings, annot=True, fmt='.3f', cmap='Blues', ax=ax)
-    ax.set_title('Faktorová analýza s rotací Varimax', fontweight='bold')
-    plt.tight_layout()
-    uloz_graf('05c_fa_varimax_loadings.png')
-
-    return {'kmo_val': kmo_val, 'chi2_b': chi2_b, 'p_val_b': p_val_b, 'cum_var_2': cum_var[1]}
-
-
-# 6. Shlukování
-def analyzuj_shluky(df):
-    print('\nShlukování (Ward a K-means)...')
-
-    clus_vars = ['dist_m', 'angle_deg', 'xG']
-    X_clus = StandardScaler().fit_transform(df[clus_vars])
-    link_mat = linkage(X_clus, method='ward', metric='euclidean')
-
-    # Nastavení řezu na 3 shluky (mezi spojením 3->2 a 4->3)
-    h_cut_3 = (link_mat[-2, 2] + link_mat[-3, 2]) / 2.0
-    ward_raw = fcluster(link_mat, 3, criterion='maxclust')
-
-    df_c = df.copy()
-    mean_dists = {cid: df_c[ward_raw == cid]['dist_m'].mean() for cid in np.unique(ward_raw)}
-    sorted_cids = sorted(mean_dists, key=mean_dists.get)
-    label_map = {old: new for new, old in enumerate(sorted_cids)}
-    df_c['cluster'] = [label_map[l] for l in ward_raw]
-
-    k_range = list(range(2, 7))
-    sil_scores, inertias = [], []
-    for k in k_range:
-        km = KMeans(n_clusters=k, random_state=42, n_init=15).fit(X_clus)
-        sil_scores.append(silhouette_score(X_clus, km.labels_))
-        inertias.append(km.inertia_)
-
-    c1, c2, c3 = df_c[df_c['cluster'] == 0], df_c[df_c['cluster'] == 1], df_c[df_c['cluster'] == 2]
-
-    fig, (ax_dend, ax_map) = plt.subplots(1, 2, figsize=(15.2, 6.4))
-    dendrogram(link_mat, ax=ax_dend, truncate_mode='lastp', p=20, color_threshold=h_cut_3)
-    ax_dend.axhline(h_cut_3, color='#d62728', linestyle='--')
-    ax_dend.set_title('Dendrogram hierarchického shlukování', fontweight='bold')
-
-    nakresli_hriste(ax_map)
-    ax_map.scatter(c3['x_m'], c3['y_m'], c='#1f77b4', s=45, alpha=0.60, label=f'Dálka (n={len(c3)})')
-    ax_map.scatter(c2['x_m'], c2['y_m'], c='#ff7f0e', s=55, alpha=0.75, label=f'Velké vápno (n={len(c2)})')
-    ax_map.scatter(c1['x_m'], c1['y_m'], c='#d62728', s=70, alpha=0.90, label=f'Malé vápno (n={len(c1)})')
-    ax_map.legend(loc='upper left')
-    ax_map.set_title('Taktické zóny zakončení (k = 3)', fontweight='bold')
-    plt.tight_layout()
-    uloz_graf('06b_mapa_shluku.png')
-
-    return {'opt_k': 3, 'c1_n': len(c1), 'c2_n': len(c2), 'c3_n': len(c3)}
-
-
-# 7. Logistická regrese a ROC
-def analyzuj_logistickou_regresi(df):
-    print('\nVýpočet logistické regrese...')
-
-    shot_dummies = pd.get_dummies(df['shotType'], prefix='shotType', drop_first=True, dtype=float)
-    X_reg = pd.concat([df[['dist_m', 'angle_deg', 'minute']], shot_dummies], axis=1)
-    X_reg_const = sm.add_constant(X_reg)
-    y_reg = df['goal']
-
-    logit_mod = sm.Logit(y_reg, X_reg_const).fit(disp=False)
-    coefs = logit_mod.params
-    p_vals = logit_mod.pvalues
-    odds_r = np.exp(coefs)
-
-    y_pred_prob = logit_mod.predict(X_reg_const)
-    fpr_mod, tpr_mod, _ = roc_curve(y_reg, y_pred_prob)
-    auc_mod = auc(fpr_mod, tpr_mod)
-    fpr_xg, tpr_xg, _ = roc_curve(y_reg, df['xG'])
-    auc_xg = auc(fpr_xg, tpr_xg)
-
-    mod_univ = sm.Logit(y_reg, sm.add_constant(df['dist_m'])).fit(disp=False)
-    dist_seq = np.linspace(2, 42, 200)
-    prob_seq = mod_univ.predict(sm.add_constant(dist_seq))
-
-    fig, (ax_sig, ax_roc) = plt.subplots(1, 2, figsize=(14.5, 6.2))
-    ax_sig.scatter(df[df['goal'] == 0]['dist_m'], np.zeros(sum(df['goal'] == 0)), c='#1f77b4', alpha=0.45)
-    ax_sig.scatter(df[df['goal'] == 1]['dist_m'], np.ones(sum(df['goal'] == 1)), c='#d62728', alpha=0.85)
-    ax_sig.plot(dist_seq, prob_seq, color='#d62728', linewidth=3.0)
-    ax_sig.set_title('Logistická S-křivka vzdálenosti', fontweight='bold')
-
-    ax_roc.plot(fpr_mod, tpr_mod, color='#d62728', lw=3.0, label=f'Náš model (AUC = {auc_mod:.3f})')
-    ax_roc.plot(fpr_xg, tpr_xg, color='#1f77b4', lw=2.4, linestyle='-.', label=f'xG (AUC = {auc_xg:.3f})')
-    ax_roc.plot([0, 1], [0, 1], color='#888888', linestyle='--')
-    ax_roc.legend()
-    ax_roc.set_title('ROC křivka', fontweight='bold')
-    plt.tight_layout()
-    uloz_graf('07b_logisticka_krivka.png')
-
-    return {'llr_p': logit_mod.llr_pvalue, 'llr_chi2': logit_mod.llr, 'p_vals': p_vals, 'odds_r': odds_r,
-            'auc_mod': auc_mod, 'auc_xg': auc_xg}
-
-
-# 8. Export tabulky hypotéz
-def exportuj_tabulku_hypotez(vysledky):
-    print('\nGenerování tabulky hypotéz...')
-
-    sw = vysledky['norm']['sw']
-    hypotezy = [
-        ('1', 'Shapiro-Wilk (dist_m)', 'Vzdálenost dist_m má normální rozdělení', f"W = {sw['dist_m']['W']:.4f}",
-         sw['dist_m']['p']),
-        ('2', 'Levene (dist_m)', 'Rozptyly vzdálenosti jsou mezi skupinami shodné',
-         f"L = {vysledky['norm']['L_stat']:.3f}", vysledky['norm']['L_p']),
-        ('3', 'Spearman (dist_m, xG)', 'Korelace mezi vzdáleností a xG je nulová', f"r = {vysledky['kor']['r_sp']:.3f}",
-         vysledky['kor']['p_sp']),
-        ('4', 'Welch ANOVA (dist_m)', 'Střední vzdálenosti střel jsou shodné',
-         f"F = {vysledky['anv']['F_welch_d']:.1f}", vysledky['anv']['p_welch_d']),
-        ('5', 'MANOVA', 'Vektory [dist, úhel] jsou shodné', f"Pillai = {vysledky['anv']['pillai_val']:.3f}",
-         vysledky['anv']['pillai_p']),
-        ('6', 'Bartlett test PCA', 'Korelační matice je jednotková', f"χ² = {vysledky['pca']['chi2_b']:.1f}",
-         vysledky['pca']['p_val_b']),
-        ('7', 'Logit LLR', 'Všechny koeficienty modelu jsou nulové', f"χ² = {vysledky['logit']['llr_chi2']:.1f}",
-         vysledky['logit']['llr_p'])
-    ]
-
-    radky_tabulky = [
-        {'Metoda': m, 'Nulová hypotéza': h, 'Statistika': s, 'p-hodnota': formatuj_p(p), 'Rozhodnutí': rozhodni_h0(p)}
-        for _, m, h, s, p in hypotezy]
-    df_hyp_out = pd.DataFrame(radky_tabulky)
-    df_hyp_out.to_csv(os.path.join(VYSTUPY_DIR, 'tabulka_hypotezy.csv'), index=False)
-    print('Hotovo. Tabulka uložena do tabulka_hypotezy.csv')
-
-
-# Hlavní spouštěcí blok
+    return float(num / (num + np.sum(A ** 2)))
+
+
+def vzdalenost_na_branku(x, y):
+    return float(((BRANKA_X - x) ** 2 + (BRANKA_Y - y) ** 2) ** 0.5)
+
+
+def prah_vzdalenosti(b0, b1, hladina):
+    """Vzdálenost, pod níž model předpovídá alespoň danou pravděpodobnost gólu."""
+    d = np.linspace(2.0, 40.0, 381)
+    p = logit_p(b0, b1, d)
+    if p.max() < hladina or p.min() > hladina:
+        return float('nan')
+    return float(np.interp(-hladina, -p, d))
+
+
+# --------------------------------------------------------------------------------------------
+# Příprava dat: jedna tabulka pro všechny kroky (hra bez penalt)
+# --------------------------------------------------------------------------------------------
+def priprav(op):
+    """Odvozené proměnné společné všem krokům.
+
+    y_dev  – boční odchylka od osy branky (m); spolu se vzdáleností a úhlem popisuje polohu střely.
+    akce   – akce před střelou, řídké kategorie (< ~20 střel) sloučeny do „Other“.
+    """
+    df = op.copy()
+    df['y_dev'] = (df.y_m - BRANKA_Y).abs()
+    df['akce'] = df.lastAction.where(df.lastAction.isin(AKCE_HLAVNI), 'Other')
+    return df
+
+
+def _p_sloupec(tab):
+    """Název sloupce s p-hodnotou (pingouin ho mezi verzemi přejmenovává)."""
+    for kandidat in ('p_unc', 'p-unc', 'pval', 'p-val', 'p_val'):
+        if kandidat in tab.columns:
+            return kandidat
+    return [c for c in tab.columns if c.lower().startswith('p')][-1]
+
+
+def _profil(df, klic):
+    """Počet, góly, konverze s Wilsonovým IS, xG a poloha pro každou skupinu."""
+    t = agregat(df, klic)
+    t['podil_strel_pct'] = 100 * t.pocet / len(df)
+    t['prum_y_dev_m'] = df.groupby(klic, observed=False).y_dev.mean()
+    meze = [wilson(g, n) for g, n in zip(t.goly, t.pocet)]
+    t['konverze_IS_low'] = [m[0] for m in meze]
+    t['konverze_IS_high'] = [m[1] for m in meze]
+    return t
+
+
+# --------------------------------------------------------------------------------------------
+# Krok 1 – Diagnostika rozdělení: určuje, jaké metody smí následovat
+# --------------------------------------------------------------------------------------------
+def krok1_diagnostika(df):
+    """Normalita (jedno- i vícerozměrná), odlehlé střely a shoda rozptylů.
+
+    Výsledek neslouží trenérovi přímo; zdůvodňuje volbu robustních metod v krocích 2–5
+    (Spearman, Pillaiova stopa, Games-Howell, logistická regrese místo diskriminační analýzy).
+    """
+    print('\n[1] Diagnostika rozdělení polohy střel (vzdálenost, úhel, boční odchylka)')
+    sw = {}
+    for kol in GEOMETRIE + ['xG']:
+        W, p = stats.shapiro(df[kol])
+        sw[kol] = (float(W), float(p))
+        print('    Shapiro-Wilk %-10s W = %.4f, p = %s -> %s' % (kol, W, cz_p(p), rozhodni_h0(p)))
+    hz = pg.multivariate_normality(df[GEOMETRIE])
+    X = df[GEOMETRIE].to_numpy(float)
+    rozdil = X - X.mean(axis=0)
+    d2 = np.sum(rozdil @ np.linalg.pinv(np.cov(X, rowvar=False)) * rozdil, axis=1)
+    odlehle = int((d2 > stats.chi2.ppf(0.975, df=len(GEOMETRIE))).sum())
+    ty = df[df.shotType.isin(TYPY_ZAKONCENI)]
+    L, L_p = stats.levene(*[s.dist_m for _, s in ty.groupby('shotType')], center='median')
+    print('    Henze-Zirkler HZ = %.2f, p = %s -> %s' % (float(hz.hz), cz_p(float(hz.pval)),
+                                                       rozhodni_h0(float(hz.pval))))
+    print('    Mahalanobis D² nad 97,5%% kvantilem χ²(%d): %d střel (%.1f %%)'
+          % (len(GEOMETRIE), odlehle, 100 * odlehle / len(df)))
+    print('    Levene (vzdálenost podle zakončení) W = %.2f, p = %s -> %s' % (L, cz_p(L_p), rozhodni_h0(L_p)))
+    return {'sw': sw, 'hz': float(hz.hz), 'hz_p': float(hz.pval), 'odlehle': odlehle,
+            'odlehle_pct': 100 * odlehle / len(df), 'levene': float(L), 'levene_p': float(L_p)}
+
+
+# --------------------------------------------------------------------------------------------
+# Krok 2 – Struktura polohy: korelace, PCA a faktorová analýza (→ doporučení „úhel / osa“)
+# --------------------------------------------------------------------------------------------
+def krok2_struktura(df):
+    """Z kolika nezávislých „os“ se skládá poloha střely a která z nich rozhoduje o gólu.
+
+    Faktorové skóre (Varimax) se dosadí do logistické regrese gólu: poměr šancí na 1 SD
+    každého faktoru říká, zda je důležitější hloubka (jak blízko), nebo šířka (jak moc z boku).
+    """
+    print('\n[2] Struktura polohy: Spearman, parciální korelace, PCA, faktorová analýza')
+    kor = df[GEOMETRIE + ['xG', 'goal']].corr(method='spearman')
+    print('    Spearmanova korelační matice:')
+    print(kor.round(3).to_string())
+    parc = {}
+    for cil in ('goal', 'xG'):
+        r = pg.partial_corr(data=df, x='angle_deg', y=cil, covar='dist_m', method='spearman')
+        parc[cil] = (float(r.iloc[0]['r']), float(r.iloc[0][_p_sloupec(r)]))
+        print('    Parciální Spearman úhel ~ %-4s | vzdálenost: r = %.3f, p = %s' % (cil, *parc[cil][:1],
+                                                                                    cz_p(parc[cil][1])))
+
+    kmo = vypocti_kmo(df[GEOMETRIE])
+    R = df[GEOMETRIE].corr().to_numpy()
+    n, p = len(df), len(GEOMETRIE)
+    chi2_b = float(-(n - 1 - (2 * p + 5) / 6) * np.log(np.linalg.det(R)))
+    p_b = float(stats.chi2.sf(chi2_b, p * (p - 1) // 2))
+    Z = StandardScaler().fit_transform(df[GEOMETRIE])
+    pca = PCA().fit(Z)
+    var = 100 * pca.explained_variance_ratio_
+    vl_cisla = pca.explained_variance_
+    print('    KMO = %.3f | Bartlett χ² = %.1f, p = %s | PCA: %s (vlastní čísla %s)'
+          % (kmo, chi2_b, cz_p(p_b), ', '.join('PC%d %.1f %%' % (i + 1, v) for i, v in enumerate(var)),
+             ', '.join('%.2f' % x for x in vl_cisla)))
+
+    fa = FactorAnalysis(n_components=2, rotation='varimax', random_state=42).fit(Z)
+    zateze = pd.DataFrame(fa.components_.T, index=GEOMETRIE, columns=['F1', 'F2'])
+    # Pojmenování podle dat: faktor s největší zátěží vzdálenosti = hloubka, druhý = šířka.
+    f_hloubka = zateze.loc['dist_m'].abs().idxmax()
+    f_sirka = 'F2' if f_hloubka == 'F1' else 'F1'
+    skore = pd.DataFrame(fa.transform(Z), columns=['F1', 'F2'], index=df.index)
+    # Znaménka sjednotit: kladná hloubka = blíž k brance, kladná šířka = víc z boku.
+    if np.corrcoef(skore[f_hloubka], df.dist_m)[0, 1] > 0:
+        skore[f_hloubka] *= -1
+        zateze[f_hloubka] *= -1
+    if np.corrcoef(skore[f_sirka], df.y_dev)[0, 1] < 0:
+        skore[f_sirka] *= -1
+        zateze[f_sirka] *= -1
+    zateze = zateze.rename(columns={f_hloubka: 'hloubka', f_sirka: 'šířka'})[['hloubka', 'šířka']]
+    skore = skore.rename(columns={f_hloubka: 'hloubka', f_sirka: 'sirka'})[['hloubka', 'sirka']]
+    skore = (skore - skore.mean()) / skore.std()
+    print('    Zátěže po Varimax rotaci (hloubka: + = blíž k brance, šířka: + = víc z boku):')
+    print(zateze.round(3).to_string())
+    mod = sm.Logit(df.goal, sm.add_constant(skore)).fit(disp=False)
+    ci = np.exp(mod.conf_int())
+    faktory = pd.DataFrame({'OR_na_1SD': np.exp(mod.params), 'IS_low': ci[0], 'IS_high': ci[1],
+                            'p': mod.pvalues}).drop('const')
+    print('    Logit gólu na faktorových skórech (OR na 1 SD):')
+    print(faktory.round(3).to_string())
+    return {'kor': kor, 'parc': parc, 'kmo': kmo, 'bartlett': chi2_b, 'bartlett_p': p_b,
+            'var': var, 'vlastni_cisla': vl_cisla, 'zateze': zateze, 'faktory': faktory}
+
+
+# --------------------------------------------------------------------------------------------
+# Krok 3 – Shlukování střel podle polohy (→ doporučení „výběr pozice“, tabulka střílet/přihrát)
+# --------------------------------------------------------------------------------------------
+def _jmeno_shluku(r):
+    hloubka = 'blízko' if r.prum_vzdalenost_m < 13 else ('vápno' if r.prum_vzdalenost_m < 20 else 'dálka')
+    strana = '' if hloubka == 'blízko' else (' – osa' if r.prum_y_dev_m < 7 else ' – bok')
+    return hloubka + strana
+
+
+def krok3_shluky(df):
+    """Typy střeleckých pozic z Wardova shlukování (vzdálenost, úhel, boční odchylka; bez xG).
+
+    xG do shlukování nevstupuje: je z polohy spočítané, takže by shluky jen kopírovaly xG model.
+    Počet shluků K_SHLUKU je zvolen pro čitelnost (silueta pro k = 2–6 se tiskne pro kontrolu);
+    stabilita řezu se ověřuje shodou s K-means (upravený Randův index).
+    """
+    print('\n[3] Shlukování střel podle polohy (Ward, kontrola K-means)')
+    Z = StandardScaler().fit_transform(df[GEOMETRIE])
+    link = linkage(Z, method='ward')
+    silueta = {k: float(silhouette_score(Z, fcluster(link, k, 'maxclust'))) for k in range(2, 7)}
+    print('    silueta: %s' % ', '.join('k = %d: %.3f' % kv for kv in silueta.items()))
+    stitky = fcluster(link, K_SHLUKU, 'maxclust')
+    km = KMeans(n_clusters=K_SHLUKU, random_state=42, n_init=15).fit(Z)
+    ari = float(adjusted_rand_score(stitky, km.labels_))
+
+    surove = df.assign(shluk=stitky)
+    t = _profil(surove, 'shluk').sort_values('prum_vzdalenost_m')
+    t.index = [_jmeno_shluku(r) for _, r in t.iterrows()]
+    prejmenovani = dict(zip(_profil(surove, 'shluk').sort_values('prum_vzdalenost_m').index, t.index))
+    df_s = surove.assign(shluk=surove.shluk.map(prejmenovani))
+
+    prumer = 100 * float(df.goal.mean())
+    # Pravidlo podle 95% IS konverze vůči průměru: celý interval nad = střílet, celý pod = přihrávat,
+    # interval průměr překrývá = rozhoduje situace (volný prostor, tlak obránce).
+    t['rozhodnuti'] = ['střílet' if r.konverze_IS_low > prumer
+                       else ('přihrávat, střílet jen výjimkou' if r.konverze_IS_high < prumer
+                             else 'střílet, když je volno; jinak hledat přihrávku')
+                       for _, r in t.iterrows()]
+    chi2, p_chi2, dof, _ = stats.chi2_contingency(pd.crosstab(df_s.shluk, df_s.goal))
+    print('    Ward k = %d: silueta %.3f, shoda s K-means ARI = %.3f | χ² konverze × shluk = %.1f (df = %d), p = %s'
+          % (K_SHLUKU, silueta[K_SHLUKU], ari, chi2, dof, cz_p(p_chi2)))
+    print(t[['pocet', 'goly', 'prum_vzdalenost_m', 'prum_uhel_deg', 'prum_y_dev_m', 'prum_xG',
+             'konverze_pct', 'konverze_IS_low', 'konverze_IS_high', 'rozhodnuti']].round(2).to_string())
+
+    # Hranice vzdálenosti: jednorozměrný logit gól ~ vzdálenost (jen pro snadno sdělitelné číslo).
+    mod = sm.Logit(df.goal, sm.add_constant(df[['dist_m']])).fit(disp=False)
+    b0, b1 = float(mod.params['const']), float(mod.params['dist_m'])
+    prahy = {h: prah_vzdalenosti(b0, b1, h) for h in (0.20, 0.15, 0.10, 0.05)}
+    print('    Logit gól ~ vzdálenost: OR za 1 m = %.3f; P(gól) klesá pod 10 %% při %.1f m, pod 5 %% při %.1f m'
+          % (np.exp(b1), prahy[0.10], prahy[0.05]))
+
+    # Ilustrace páky: přesun části střel z podprůměrných shluků do nadprůměrných.
+    slabe = t.index[t.konverze_pct < prumer]
+    silne = t.index[t.konverze_pct >= prumer]
+    vaha = t.pocet / t.pocet.sum()
+    presun = {}
+    for podil in (0.10, 0.20, 0.30):
+        nova = vaha.copy()
+        uvolneno = float(nova[slabe].sum()) * podil
+        nova[slabe] *= 1 - podil
+        nova[silne] += uvolneno * vaha[silne] / vaha[silne].sum()
+        presun[podil] = 100 * float((nova * t.konverze_pct / 100).sum())
+    return {'tabulka': t, 'silueta': silueta, 'ari': ari, 'chi2': float(chi2), 'p_chi2': float(p_chi2),
+            'prumer_pct': prumer, 'OR_m': float(np.exp(b1)), 'p_vzd': float(mod.pvalues['dist_m']),
+            'prahy': prahy, 'presun': presun, 'slabe': list(slabe), 'silne': list(silne),
+            'podil_slabe_pct': 100 * float(vaha[slabe].sum())}
+
+
+# --------------------------------------------------------------------------------------------
+# Krok 4 – Typ zakončení: MANOVA polohy + post-hoc (→ doporučení „hlava“, párové mapy)
+# --------------------------------------------------------------------------------------------
+def krok4_zakonceni(df):
+    """Liší se pravá noha, levá noha a hlava tím, ODKUD se střílí?
+
+    Boxův M ověřuje shodu kovariančních matic; protože ji data zamítají, rozhoduje Pillaiova
+    stopa (nejrobustnější z MANOVA statistik). Post-hoc Games-Howell – nepředpokládá shodné rozptyly
+    (Levene v kroku 1 je zamítá), proto nahrazuje Tukey HSD.
+    """
+    print('\n[4] Typ zakončení: kde se ze kterého střílí (MANOVA, Welch ANOVA, Games-Howell)')
+    ty = df[df.shotType.isin(TYPY_ZAKONCENI)].copy()
+    t = _profil(ty, 'shotType').loc[TYPY_ZAKONCENI]
+    box = pg.box_m(ty, dvs=['dist_m', 'angle_deg'], group='shotType')
+    box_chi2, box_p = float(box.iloc[0]['Chi2']), float(box.iloc[0][_p_sloupec(box)])
+    stat = MANOVA.from_formula('dist_m + angle_deg ~ shotType', data=ty).mv_test().results['shotType']['stat']
+    pillai = (float(stat.loc["Pillai's trace", 'Value']), float(stat.loc["Pillai's trace", 'Pr > F']))
+    wilks = (float(stat.loc["Wilks' lambda", 'Value']), float(stat.loc["Wilks' lambda", 'Pr > F']))
+    print('    Boxův M χ² = %.1f, p = %s | MANOVA Pillai = %.3f (p = %s), Wilks λ = %.3f (p = %s)'
+          % (box_chi2, cz_p(box_p), pillai[0], cz_p(pillai[1]), wilks[0], cz_p(wilks[1])))
+    welch, posthoc = {}, {}
+    for kol in ('dist_m', 'angle_deg'):
+        w = pg.welch_anova(data=ty, dv=kol, between='shotType')
+        welch[kol] = (float(w.iloc[0]['F']), float(w.iloc[0][_p_sloupec(w)]))
+        gh = pg.pairwise_gameshowell(data=ty, dv=kol, between='shotType')
+        posthoc[kol] = {'%s–%s' % (r.A, r.B): (float(r['diff']), float(r[_p_sloupec(gh)])) for _, r in gh.iterrows()}
+        print('    %-9s Welch F = %.1f, p = %s | Games-Howell: %s'
+              % (kol, *welch[kol][:1], cz_p(welch[kol][1]),
+                 '; '.join('%s rozdíl %.1f (p = %s)' % (k, d, cz_p(pp)) for k, (d, pp) in posthoc[kol].items())))
+    chi2, p_chi2, dof, _ = stats.chi2_contingency(pd.crosstab(ty.shotType, ty.goal))
+    print(t[['pocet', 'goly', 'prum_vzdalenost_m', 'prum_uhel_deg', 'prum_xG', 'konverze_pct',
+             'konverze_IS_low', 'konverze_IS_high']].round(2).to_string())
+    print('    χ² konverze × zakončení = %.2f (df = %d), p = %s' % (chi2, dof, cz_p(p_chi2)))
+    return {'tabulka': t, 'box_chi2': box_chi2, 'box_p': box_p, 'pillai': pillai, 'wilks': wilks,
+            'welch': welch, 'posthoc': posthoc, 'chi2': float(chi2), 'p_chi2': float(p_chi2)}
+
+
+# --------------------------------------------------------------------------------------------
+# Krok 5 – Vícerozměrné modely: co rozhoduje při STEJNÉ poloze (→ centr, standardky, hlava)
+# --------------------------------------------------------------------------------------------
+def _navrh(df):
+    """Návrhová matice: poloha + typ zakončení + akce před střelou + situace (referenční kategorie
+    pravá noha, přihrávka, otevřená hra). Úhel v jednotkách 10°, aby poměr šancí byl čitelný."""
+    X = pd.DataFrame({'dist_m': df.dist_m, 'uhel_10': df.angle_deg / 10.0}, index=df.index)
+    for prefix, sloupec, ref in (('typ', 'shotType', 'RightFoot'), ('akce', 'akce', 'Pass'),
+                                 ('sit', 'situation', 'OpenPlay')):
+        d = pd.get_dummies(df[sloupec], prefix=prefix, dtype=float)
+        X = pd.concat([X, d.drop(columns='%s_%s' % (prefix, ref))], axis=1)
+    return X
+
+
+def _efekty(model, transform=np.exp):
+    ci = model.conf_int()
+    t = pd.DataFrame({'pomer': transform(model.params), 'IS_low': transform(ci[0]),
+                      'IS_high': transform(ci[1]), 'p': model.pvalues}).drop('const')
+    t.index = [POPISY_EFEKTU.get(i, i) for i in t.index]
+    return t
+
+
+def krok5_modely(df):
+    """Dva modely se stejnými prediktory:
+
+    (a) logistická regrese GÓLU – co mění pravděpodobnost gólu (málo gólů → široké intervaly);
+    (b) lineární regrese logitu xG (robustní SE HC3) – co mění KVALITU ŠANCE; má sílu všech střel.
+    Oba drží polohu konstantní, takže „centr“ znamená „centr ze stejného místa“, ne „centr, který
+    dostal střelce blíž“. K tomu křížově validované AUC vnořených modelů: kolik každá skupina
+    proměnných přidá k předpovědi gólu.
+    """
+    print('\n[5] Vícerozměrné modely: logistická regrese gólu a regrese kvality šance (logit xG)')
+    X = _navrh(df)
+    Xc = sm.add_constant(X)
+    logit = sm.Logit(df.goal, Xc).fit(disp=False, maxiter=200)
+    ef_gol = _efekty(logit)
+    lxg = np.log(df.xG / (1 - df.xG))
+    ols = sm.OLS(lxg, Xc).fit(cov_type='HC3')
+    ef_xg = _efekty(ols)
+    print('    Logit gólu: LLR χ² = %.1f, p = %s, pseudo R² = %.3f, %d gólů / %d parametrů'
+          % (logit.llr, cz_p(logit.llr_pvalue), logit.prsquared, int(df.goal.sum()), X.shape[1]))
+    print(ef_gol.round(3).to_string())
+    print('    Regrese logit(xG): R² = %.3f' % ols.rsquared)
+    print(ef_xg.round(3).to_string())
+
+    # Vnořené modely – křížově validované AUC (5 složek × 20 opakování).
+    skupiny = [('vzdálenost', ['dist_m']), ('+ úhel', ['uhel_10']),
+               ('+ typ zakončení', [c for c in X if c.startswith('typ_')]),
+               ('+ akce před střelou', [c for c in X if c.startswith('akce_')]),
+               ('+ situace', [c for c in X if c.startswith('sit_')])]
+    y = df.goal.to_numpy()
+    deleni = list(RepeatedStratifiedKFold(n_splits=5, n_repeats=20, random_state=42).split(X, y))
+    auc, sloupce = {}, []
+    auc['xG (understat)'] = (float(np.mean([roc_auc_score(y[te], df.xG.to_numpy()[te]) for _, te in deleni])), np.nan)
+    for jmeno, nove in skupiny:
+        sloupce += nove
+        M = sm.add_constant(X[sloupce]).to_numpy(float)
+        sk = []
+        for tr, te in deleni:
+            try:
+                m = sm.Logit(y[tr], M[tr]).fit(disp=False, maxiter=200)
+                sk.append(roc_auc_score(y[te], m.predict(M[te])))
+            except Exception:  # dokonalá separace v některé složce
+                continue
+        auc[jmeno] = (float(np.mean(sk)), float(np.std(sk)))
+    print('    Křížově validované AUC: %s' % '; '.join('%s %.3f' % (k, a) for k, (a, _) in auc.items()))
+    return {'gol': ef_gol, 'xg': ef_xg, 'llr': float(logit.llr), 'llr_p': float(logit.llr_pvalue),
+            'pseudo_r2': float(logit.prsquared), 'r2_xg': float(ols.rsquared), 'n_param': int(X.shape[1]),
+            'auc': auc, 'akce': _profil(df, 'akce').sort_values('pocet', ascending=False),
+            'situace': _profil(df, 'situation').sort_values('pocet', ascending=False)}
+
+
+# --------------------------------------------------------------------------------------------
+# Krok 6 – Střelci (→ individuální zpětná vazba)
+# --------------------------------------------------------------------------------------------
+def krok6_strelci(df):
+    print('\n[6] Střelci: liší se kvalitou vybíraných pozic? (Kruskal-Wallis)')
+    t = _profil(df, 'player')
+    t = t[t.pocet >= MIN_STREL_HRAC].sort_values('prum_xG')
+    H, p = stats.kruskal(*[df.loc[df.player == h, 'xG'] for h in t.index])
+    t['podil_z_daleka_pct'] = [100 * float((df.loc[df.player == h, 'dist_m'] > 16.5).mean()) for h in t.index]
+    print('    %d střelců s n ≥ %d: H = %.2f, p = %s' % (len(t), MIN_STREL_HRAC, H, cz_p(p)))
+    print(t[['pocet', 'goly', 'prum_vzdalenost_m', 'podil_z_daleka_pct', 'prum_xG', 'konverze_pct']]
+          .round(2).to_string())
+    return {'tabulka': t, 'H': float(H), 'p': float(p), 'min_strel': MIN_STREL_HRAC}
+
+
+# --------------------------------------------------------------------------------------------
+# Mapy
+# --------------------------------------------------------------------------------------------
+def _hriste(ax):
+    pitch = Pitch(pitch_type='custom', pitch_color='grass', line_color='white', stripe_color='#c2d59d',
+                  stripe=True, pitch_length=105, pitch_width=68, linewidth=1.5, goal_type='line',
+                  line_zorder=3.2, half=True)
+    pitch.draw(ax=ax)
+    ax.set_xlim(50.5, 107.5)
+    ax.set_ylim(-2.0, 70.0)
+    ax.set_axis_on()
+    ax.set_xticks(np.arange(60, 106, 15))
+    ax.set_yticks(np.arange(0, 69, 15))
+    ax.tick_params(labelsize=8, colors='#555555', length=3)
+    for bok in ax.spines.values():
+        bok.set_visible(False)
+    ax.set_aspect('equal')
+
+
+def _plochy_nad_prahem(z, krok, prahy=(0.10, 0.05)):
+    """Jak velká plocha hřiště (v m²) má vyhlazené xG alespoň danou hodnotu.
+
+    Nahrazuje původní „značku maxima": vyhlazená plocha xG roste k brance monotónně, takže
+    maximum leží vždy na brankové čáře – to není místo, odkud by šlo střílet, a tedy ani
+    užitečná informace. Trenéra zajímá rozloha pásma nad prahem, tedy jak velká „lepší zóna"
+    skutečně je.
+    """
+    return {prah: float(np.nansum(z >= prah) * krok ** 2) for prah in prahy}
+
+
+def mapa_xg(op):
+    """Izolinie průměrného xG podle typu zakončení (požadovaná mapa)."""
+    print('\n[7] Mapa izolinií xG podle typu zakončení')
+    xx, yy = mrizka(krok=KROK_MAPA)
+    typy = ['Vse'] + TYPY_ZAKONCENI
+    plochy = {}
+    for typ in typy:
+        vzorek = op if typ == 'Vse' else op[op.shotType == typ]
+        z, _se, _n_eff = nw_plocha(vzorek.x_m, vzorek.y_m, vzorek.xG, xx, yy, H_MAPA)
+        masa = jadrova_masa(vzorek.x_m, vzorek.y_m, xx, yy, H_MAPA)
+        maskovana = z.copy()
+        maskovana[masa < MIN_MASA_MAPA] = np.nan
+        plochy[typ] = {'z': maskovana, 'masa': masa, 'prah': MIN_MASA_MAPA, 'n': len(vzorek)}
+
+    hodnoty = np.concatenate([plochy[t]['z'].ravel() for t in typy[1:]])
+    urovne = np.unique(np.round(np.nanpercentile(hodnoty, [5, 20, 40, 60, 80, 95]), 3))
+    cmap = LinearSegmentedColormap.from_list('xg', BARVY_SEKVENCE, N=256)
+    print('    úrovně izolinií: %s' % ', '.join(cz(u, 3) for u in urovne))
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 12.6))
+    shrnuti = {}
+    for ax, typ in zip(axes.ravel(), typy):
+        data = plochy[typ]
+        _hriste(ax)
+        ax.contourf(xx, yy, data['masa'], levels=[-np.inf, data['prah']], colors='#BFC5CB',
+                    alpha=0.55, hatches=['///'], zorder=1.3)
+        # extend='max': bez něj contourf nevyplní hodnoty nad nejvyšší úrovní a nejcennější
+        # prostor před brankou zůstal na mapě jako prázdný trávník.
+        ax.contourf(xx, yy, data['z'], levels=urovne, cmap=cmap, alpha=0.80, zorder=1.7, extend='max')
+        cs = ax.contour(xx, yy, data['z'], levels=urovne, colors='#0A2A45', linewidths=1.2, zorder=3.4)
+        ax.clabel(cs, fmt='%.2f', fontsize=8.5, colors='#0A2A45', inline=True)
+        vzorek = op if typ == 'Vse' else op[op.shotType == typ]
+        ax.scatter(vzorek.x_m, vzorek.y_m, s=7, c='#222222', alpha=0.22, zorder=2.8)
+        plochy_prahu = _plochy_nad_prahem(data['z'], KROK_MAPA)
+        pokryti = 100 * float(np.isfinite(data['z']).mean())
+        ax.set_title('%s (n = %d)\nxG ≥ 0,10 na %s m² · xG ≥ 0,05 na %s m²'
+                     % (NAZVY_TYPU[typ], data['n'], cz(plochy_prahu[0.10], 0), cz(plochy_prahu[0.05], 0)),
+                     fontsize=12, fontweight='bold')
+        shrnuti[typ] = {'n': data['n'], 'pokryti_pct': pokryti, 'plochy': plochy_prahu}
+        print('    %-18s n = %3d | plocha s oporou %5.1f %% | xG ≥ 0,10 na %5.0f m² | xG ≥ 0,05 na %5.0f m²'
+              % (NAZVY_TYPU[typ], data['n'], pokryti, plochy_prahu[0.10], plochy_prahu[0.05]))
+
+    fig.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(urovne.min(), urovne.max())),
+                 ax=axes, shrink=0.62, pad=0.06, extend='max').set_label('Průměrné xG', fontsize=12, labelpad=10)
+    fig.suptitle('Izolinie průměrného xG podle typu zakončení (jádrové vyhlazení, h = %.0f m)' % H_MAPA,
+                 fontsize=15, fontweight='bold', y=0.995)
+    fig.savefig(SOUBOR_MAPA, bbox_inches='tight', facecolor='white')
+    plt.close(fig)
+    print('    uloženo: %s' % SOUBOR_MAPA.name)
+    return {'urovne': urovne, 'shrnuti': shrnuti, 'h': H_MAPA}
+
+
+def mapa_rozdil(op):
+    """Párový rozdíl ploch xG mezi dvěma typy zakončení ve stejném místě (A − B).
+
+    Tři panely: pravá − levá, pravá − hlava, levá − hlava. Kladná hodnota (červená) = typ A
+    má v okolí bodu vyšší průměrné xG než typ B, záporná (modrá) = vyšší má typ B.
+    """
+    print('\n[8] Mapa párového rozdílu xG mezi typy zakončení (A − B)')
+    xx, yy = mrizka(krok=KROK_RODIL)
+    plochy = {}
+    for typ in TYPY_ZAKONCENI:
+        s = op[op.shotType == typ]
+        m, se, _ = nw_plocha(s.x_m, s.y_m, s.xG, xx, yy, H_RODIL)
+        plochy[typ] = {'m': m, 'se': se, 'masa': jadrova_masa(s.x_m, s.y_m, xx, yy, H_RODIL), 'n': len(s)}
+
+    vys = {}
+    for typ_a, typ_b in PARY_ZAKONCENI:
+        a, b = plochy[typ_a], plochy[typ_b]
+        rodil = a['m'] - b['m']
+        se = np.sqrt(a['se'] ** 2 + b['se'] ** 2)
+        # obě skupiny musí mít v okolí bodu oporu v datech
+        podporano = (a['masa'] >= MIN_MASA_RODIL_SKUPINA) & (b['masa'] >= MIN_MASA_RODIL_SKUPINA)
+        vyznamne = podporano & (np.abs(rodil) > 1.96 * se)
+        klic = '%s-%s' % (typ_a, typ_b)
+        vys[klic] = {'a': typ_a, 'b': typ_b, 'n_a': a['n'], 'n_b': b['n'],
+                     'rodil': np.where(podporano, rodil, np.nan),
+                     # šrafujeme pouze místa bez opory v datech; místa bez důkazu zůstávají bez šrafu
+                     'bez_dat': np.where(podporano, np.nan, 1.0),
+                     # hranice významných oblastí se kreslí tučnou čarou
+                     'vyznamne_bin': np.where(vyznamne, 1.0, np.nan),
+                     'podporano_pct': 100 * float(podporano.mean()),
+                     'vyznamne_pct': 100 * float(vyznamne.mean()),
+                     # plus = průkazně lepší A, minus = průkazně lepší B
+                     'vyznamne_plus_pct': 100 * float((vyznamne & (rodil > 0)).mean()),
+                     'vyznamne_minus_pct': 100 * float((vyznamne & (rodil < 0)).mean())}
+        d = vys[klic]
+        print('    %-11s − %-11s | podpořeno %5.1f %% | významně %5.2f %% (lepší A %.2f %%, lepší B %.2f %%)'
+              % (NAZVY_TYPU[typ_a], NAZVY_TYPU[typ_b], d['podporano_pct'], d['vyznamne_pct'],
+                 d['vyznamne_plus_pct'], d['vyznamne_minus_pct']))
+
+    hodnoty = np.nanmax([np.nanmax(np.abs(v['rodil'])) for v in vys.values()])
+    hranice = max(0.02, float(np.round(hodnoty, 2)))
+    norm = TwoSlopeNorm(vmin=-hranice, vcenter=0.0, vmax=hranice)
+    cmap = matplotlib.colormaps['coolwarm']
+    barva_a, barva_b = cmap(0.92), cmap(0.08)
+
+    fig, axes = plt.subplots(1, 3, figsize=(19.5, 8.8))
+    for ax, data in zip(axes, vys.values()):
+        nazev_a, nazev_b = NAZVY_TYPU[data['a']], NAZVY_TYPU[data['b']]
+        _hriste(ax)
+        ax.contourf(xx, yy, data['rodil'], levels=15, norm=norm, cmap=cmap, alpha=0.85, zorder=1.7)
+        urovne_d = [-hranice, -0.75 * hranice, -0.4 * hranice, 0.0, 0.4 * hranice, 0.75 * hranice, hranice]
+        cs = ax.contour(xx, yy, data['rodil'], levels=urovne_d, colors='#444444',
+                        linewidths=0.8, linestyles='solid', zorder=3.4)
+        ax.clabel(cs, fmt='%.2f', fontsize=8.5, colors='#0A2A45', inline=True)
+        ax.contourf(xx, yy, data['bez_dat'], levels=[0.5, 1.5], colors='#8C8C8C', alpha=0.45,
+                    hatches=['///'], zorder=1.4)
+        if data['vyznamne_pct'] > 0:
+            ax.contourf(xx, yy, np.nan_to_num(data['vyznamne_bin']), levels=[0.5, 1.5], colors='none',
+                        hatches=['..'], zorder=3.5)
+            ax.contour(xx, yy, np.nan_to_num(data['vyznamne_bin']), levels=[0.5], colors='#000000',
+                       linewidths=2.4, zorder=3.6)
+        kratce = {'RightFoot': 'pravá', 'LeftFoot': 'levá', 'Head': 'hlava'}
+        ax.set_title('%s − %s  (n = %d / %d)\nprůkazně lepší: %s %s %% · %s %s %%'
+                     % (nazev_a, nazev_b.lower(), data['n_a'], data['n_b'], kratce[data['a']],
+                        cz(data['vyznamne_plus_pct']), kratce[data['b']], cz(data['vyznamne_minus_pct'])),
+                     fontsize=11.5, fontweight='bold')
+        # legenda barev přímo v panelu: která barva patří kterému zakončení
+        ax.text(0.02, 0.015, '■ lepší %s' % nazev_a.lower(), transform=ax.transAxes, fontsize=10,
+                color=barva_a, fontweight='bold', va='bottom', ha='left', zorder=5,
+                bbox=dict(facecolor='white', alpha=0.85, edgecolor='none', pad=2))
+        ax.text(0.98, 0.015, '■ lepší %s' % nazev_b.lower(), transform=ax.transAxes, fontsize=10,
+                color=barva_b, fontweight='bold', va='bottom', ha='right', zorder=5,
+                bbox=dict(facecolor='white', alpha=0.85, edgecolor='none', pad=2))
+    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes, shrink=0.8, pad=0.015).set_label(
+        'Rozdíl průměrného xG (první − druhé zakončení)', fontsize=11, labelpad=10)
+    fig.suptitle('Které ze dvou zakončení má ze stejného místa vyšší xG? (h = %.0f m; šrafy = bez opory '
+                 'v datech, tečkovaně s tlustou černou hranicí = průkazný rozdíl)' % H_RODIL,
+                 fontsize=15, fontweight='bold', y=0.86)
+    fig.savefig(SOUBOR_RODIL, bbox_inches='tight', facecolor='white')
+    plt.close(fig)
+    print('    uloženo: %s' % SOUBOR_RODIL.name)
+    vracene = ('rodil', 'bez_dat', 'vyznamne_bin')
+    return {'h': H_RODIL, 'hranice': hranice,
+            'pary': {k: {kk: vv for kk, vv in d.items() if kk not in vracene} for k, d in vys.items()}}
+
+
+def _vahy(x, y, xx, yy, h):
+    gx, gy = xx.ravel(), yy.ravel()
+    X, Y = np.asarray(x, float), np.asarray(y, float)
+    return np.exp(-((gx[:, None] - X[None, :]) ** 2 + (gy[:, None] - Y[None, :]) ** 2) / (2.0 * h * h))
+
+
+def _vazeny_soucet(x, y, v, xx, yy, h):
+    """Σ w·v v okolí každého bodu mřížky (např. kolik gólů tam čeká model)."""
+    return (_vahy(x, y, xx, yy, h) @ np.asarray(v, float)).reshape(xx.shape)
+
+
+def _se_pod_h0(x, y, rozptyl, xx, yy, h):
+    """SE vyhlazeného průměru s Gaussovými vahami w: sqrt(Σ w² σ²) / Σ w."""
+    W = _vahy(x, y, xx, yy, h)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        se = np.sqrt((W ** 2) @ np.asarray(rozptyl, float)) / W.sum(axis=1)
+    return se.reshape(xx.shape)
+
+
+def mapa_konverze(op):
+    """Skutečná konverze vs. xG ze stejného místa, podle typu zakončení.
+
+    Pro každou střelu d = gól − xG (gól 0/1). Vyhlazený průměr d v okolí bodu = o kolik se
+    odtud skutečně dávalo víc (kladné) nebo méně (záporné) gólů na střelu, než čekal model.
+    Protože jde o stejné střely, rozdíl se vyhlazuje přímo (párově) a SE vychází z rozptylu d.
+    """
+    print('\n[9] Mapa skutečné konverze vs. xG podle typu zakončení (góly − xG)')
+    xx, yy = mrizka(krok=KROK_KONVERZE)
+    typy = ['Vse'] + TYPY_ZAKONCENI
+    vys = {}
+    for typ in typy:
+        s = op if typ == 'Vse' else op[op.shotType == typ]
+        d = s.goal.astype(float) - s.xG
+        m, _, _ = nw_plocha(s.x_m, s.y_m, d, xx, yy, H_KONVERZE)
+        masa = jadrova_masa(s.x_m, s.y_m, xx, yy, H_KONVERZE)
+        # SE za H0 „model sedí“: Var(gól − xG) = xG·(1 − xG) pro každou střelu. Empirický rozptyl d
+        # v okolí bez gólů je téměř nulový a dělal by z každého „žádný gól“ falešně průkazný rozdíl.
+        se = _se_pod_h0(s.x_m, s.y_m, s.xG * (1 - s.xG), xx, yy, H_KONVERZE)
+        ocek_goly = _vazeny_soucet(s.x_m, s.y_m, s.xG, xx, yy, H_KONVERZE)
+        podporano = masa >= MIN_MASA_KONVERZE
+        vyznamne = podporano & (ocek_goly >= MIN_OCEK_GOLY_KONVERZE) & (np.abs(m) > 1.96 * se)
+        # celkový test: góly vs. součet xG (rozptyl součtu Bernoulliho pokusů s p = xG)
+        goly, sxg = int(s.goal.sum()), float(s.xG.sum())
+        z = (goly - sxg) / np.sqrt(float((s.xG * (1 - s.xG)).sum()))
+        vys[typ] = {'rodil': np.where(podporano, m, np.nan), 'bez_dat': np.where(podporano, np.nan, 1.0),
+                    'vyznamne_bin': np.where(vyznamne, 1.0, np.nan), 'n': len(s), 'goly': goly, 'xg': sxg,
+                    'p': float(2 * stats.norm.sf(abs(z))),
+                    'podporano_pct': 100 * float(podporano.mean()),
+                    'vyznamne_plus_pct': 100 * float((vyznamne & (m > 0)).mean()),
+                    'vyznamne_minus_pct': 100 * float((vyznamne & (m < 0)).mean())}
+        r = vys[typ]
+        print('    %-18s n = %3d | góly %3d vs. xG %6.1f (p = %s) | podpořeno %5.1f %% | průkazně víc %.2f %%, '
+              'méně %.2f %%' % (NAZVY_TYPU[typ], r['n'], goly, sxg, cz_p(r['p']), r['podporano_pct'],
+                                r['vyznamne_plus_pct'], r['vyznamne_minus_pct']))
+
+    hodnoty = np.nanmax([np.nanmax(np.abs(v['rodil'])) for v in vys.values()])
+    hranice = max(0.02, float(np.round(hodnoty, 2)))
+    norm = TwoSlopeNorm(vmin=-hranice, vcenter=0.0, vmax=hranice)
+    cmap = matplotlib.colormaps['coolwarm']
+    urovne_d = [-hranice, -0.75 * hranice, -0.4 * hranice, 0.0, 0.4 * hranice, 0.75 * hranice, hranice]
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 12.6))
+    for ax, typ in zip(axes.ravel(), typy):
+        data = vys[typ]
+        s = op if typ == 'Vse' else op[op.shotType == typ]
+        _hriste(ax)
+        ax.contourf(xx, yy, data['rodil'], levels=15, norm=norm, cmap=cmap, alpha=0.85, zorder=1.7)
+        cs = ax.contour(xx, yy, data['rodil'], levels=urovne_d, colors='#444444', linewidths=0.8,
+                        linestyles='solid', zorder=3.4)
+        ax.clabel(cs, fmt='%.2f', fontsize=8.5, colors='#0A2A45', inline=True)
+        ax.contourf(xx, yy, data['bez_dat'], levels=[0.5, 1.5], colors='#8C8C8C', alpha=0.45,
+                    hatches=['///'], zorder=1.4)
+        if np.isfinite(data['vyznamne_bin']).any():
+            ax.contourf(xx, yy, np.nan_to_num(data['vyznamne_bin']), levels=[0.5, 1.5], colors='none',
+                        hatches=['..'], zorder=3.5)
+            ax.contour(xx, yy, np.nan_to_num(data['vyznamne_bin']), levels=[0.5], colors='#000000',
+                       linewidths=2.4, zorder=3.6)
+        # střely: góly plně, ostatní jen jako slabé tečky
+        ax.scatter(s.x_m[s.goal == 0], s.y_m[s.goal == 0], s=6, c='#222222', alpha=0.18, zorder=2.8)
+        ax.scatter(s.x_m[s.goal == 1], s.y_m[s.goal == 1], s=22, c='#FFFFFF', edgecolors='#000000',
+                   linewidths=0.8, zorder=2.9)
+        ax.set_title('%s (n = %d)\ngóly %d vs. xG %s (%s) · p = %s'
+                     % (NAZVY_TYPU[typ], data['n'], data['goly'], cz(data['xg']),
+                        ('+' if data['goly'] >= data['xg'] else '−') + cz(abs(data['goly'] - data['xg'])),
+                        cz_p(data['p'])), fontsize=12, fontweight='bold')
+        ax.text(0.02, 0.015, '■ víc gólů než xG', transform=ax.transAxes, fontsize=10, color=cmap(0.92),
+                fontweight='bold', va='bottom', ha='left', zorder=5,
+                bbox=dict(facecolor='white', alpha=0.85, edgecolor='none', pad=2))
+        ax.text(0.98, 0.015, '■ méně gólů než xG', transform=ax.transAxes, fontsize=10, color=cmap(0.08),
+                fontweight='bold', va='bottom', ha='right', zorder=5,
+                bbox=dict(facecolor='white', alpha=0.85, edgecolor='none', pad=2))
+    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes, shrink=0.62, pad=0.06).set_label(
+        'Skutečná konverze − průměrné xG (góly na střelu)', fontsize=12, labelpad=10)
+    fig.suptitle('Dává se odtud víc gólů, než čeká model? (h = %.0f m; šrafy = bez opory v datech,\n'
+                 'tečkovaně s tlustou černou hranicí = průkazný rozdíl; bílé body = góly)' % H_KONVERZE,
+                 fontsize=15, fontweight='bold', y=0.995)
+    fig.savefig(SOUBOR_KONVERZE, bbox_inches='tight', facecolor='white')
+    plt.close(fig)
+    print('    uloženo: %s' % SOUBOR_KONVERZE.name)
+    vracene = ('rodil', 'bez_dat', 'vyznamne_bin')
+    return {'h': H_KONVERZE, 'hranice': hranice,
+            'typy': {t: {k: v for k, v in d.items() if k not in vracene} for t, d in vys.items()}}
+
+
+def chybejici_souradnice():
+    """Jsou vyřazené střely bez X/Y podobné ponechaným? (možné zkreslení výběrem)"""
+    raw = pd.read_csv(DATA.parent / 'shots_outcome_Final.csv', keep_default_na=False,
+                      na_values=['', 'NaN', 'nan', 'null', 'NULL'])
+    raw = raw[raw.result != 'OwnGoal']
+    chybi = raw.X.isna() | raw.Y.isna()
+    gol = raw.result == 'Goal'
+    hlava = raw.shotType == 'Head'
+    vys = {'n_chybi': int(chybi.sum()), 'goly_chybi': int((gol & chybi).sum()), 'goly_celkem': int(gol.sum()),
+           'konverze_chybi': 100 * float(gol[chybi].mean()), 'konverze_ponechano': 100 * float(gol[~chybi].mean()),
+           'hlavy_chybi_pct': 100 * float(chybi[hlava].mean()), 'vse_chybi_pct': 100 * float(chybi.mean())}
+    _, vys['p'], _, _ = stats.chi2_contingency(pd.crosstab(chybi, gol))
+    print('\n[0] Vyřazené střely bez souřadnic: %d (z toho %d z %d gólů), konverze %.1f %% vs. ponechané %.1f %%, '
+          'χ² p = %s; chybí %.0f %% hlaviček vs. %.0f %% všech střel'
+          % (vys['n_chybi'], vys['goly_chybi'], vys['goly_celkem'], vys['konverze_chybi'],
+             vys['konverze_ponechano'], cz_p(vys['p']), vys['hlavy_chybi_pct'], vys['vse_chybi_pct']))
+    return vys
+
+
+def kurva_cv(op, sirky=(3, 4, 5, 6, 8, 10, 12, 14, 16, 18)):
+    """Leave-one-out křížová validace šířky jádra (pro doklad volby vyhlazení)."""
+    x = op.x_m.to_numpy(float)
+    y = op.y_m.to_numpy(float)
+    v = op.xG.to_numpy(float)
+    d2 = (x[:, None] - x[None, :]) ** 2 + (y[:, None] - y[None, :]) ** 2
+    kurva = {}
+    for h in sirky:
+        W = np.exp(-d2 / (2.0 * h * h))
+        np.fill_diagonal(W, 0.0)
+        sw = W.sum(axis=1)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            pred = np.where(sw > 0, (W @ v) / sw, np.nan)
+        ok = np.isfinite(pred)
+        kurva[h] = float(np.mean((v[ok] - pred[ok]) ** 2))
+    return kurva
+
+
 if __name__ == '__main__':
-    df_clean = pd.read_csv(DATA_PATH)
-    print(f'Zahajuji analýzu dat (načteno {len(df_clean)} střel).')
+    t0 = time.time()
+    vse = nacti(vrat_penality=True)
+    op = priprav(nacti())
+    print('=' * 96)
+    print('VMM – Střelecká úspěšnost | skript 2 | %d střel (z toho %d bez penalt), %d gólů'
+          % (len(vse), len(op), int(vse.goal.sum())))
+    print('=' * 96)
 
-    vysledky = {}
-    eda_a_prostorova_mapa(df_clean)
-    vysledky['norm'] = analyzuj_normalitu(df_clean)
-    vysledky['kor'] = analyzuj_korelace(df_clean)
-    vysledky['anv'] = analyzuj_anova_manova(df_clean)
-    vysledky['hraci'] = analyzuj_hrace(df_clean)
-    vysledky['pca'] = analyzuj_pca_a_fa(df_clean)
-    vysledky['clus'] = analyzuj_shluky(df_clean)
-    vysledky['logit'] = analyzuj_logistickou_regresi(df_clean)
-    exportuj_tabulku_hypotez(vysledky)
+    v = {'chybi': chybejici_souradnice()}
+    v['diag'] = krok1_diagnostika(op)
+    v['struktura'] = krok2_struktura(op)
+    v['shluky'] = krok3_shluky(op)
+    v['zakonceni'] = krok4_zakonceni(op)
+    v['modely'] = krok5_modely(op)
+    v['strelci'] = krok6_strelci(op)
+    v['mapa'] = mapa_xg(op)
+    v['rodil'] = mapa_rozdil(op)
+    v['konverze'] = mapa_konverze(op)
 
-    print('\nAnalýza úspěšně dokončena.')
+    cv = kurva_cv(op)
+    print('\n[10] Volba šířky jádra (leave-one-out MSE na datech bez penalt):')
+    for h, mse in cv.items():
+        print('    h = %2d m -> MSE = %.6f' % (h, mse))
+
+    from doporuceni_text import napis_doporuceni
+    napis_doporuceni(vse, op, v, SOUBOR_DOPORUCENI, cv=cv)
+
+    print('\n' + '=' * 96)
+    print('Hotovo za %.0f s. Výstupy:' % (time.time() - t0))
+    for soubor in (SOUBOR_DOPORUCENI, SOUBOR_MAPA, SOUBOR_RODIL, SOUBOR_KONVERZE):
+        print('  %s' % soubor)

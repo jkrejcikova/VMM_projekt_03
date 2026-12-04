@@ -21,13 +21,23 @@ VMM_projekt_03/
 │   └── clean_shots.csv                      # Očištěná data v reálných metrech (735 střel)
 ├── kody/
 │   ├── 01_predzpracovani.py                 # Skript 1: Čištění dat, přepočet na metry, geometrie
-│   ├── 02_analyza.py                        # Skript 2: Vícerozměrná analýza a generování grafů/tabulek
-│   └── vytvor_prezentaci.py                 # Skript 3: Generátor výsledné PPTX prezentace (15 slidů)
+│   ├── 02_analyza.py                        # Skript 2: Vícerozměrná analýza v 6 krocích → doporučení pro trenéry + mapy
+│   ├── doporuceni_text.py                   # Generator textu doporučení (volá ho 02_analyza, samo se nespouští)
+│   ├── vytvor_prezentaci.py                 # Skript 3: Generátor výsledné PPTX prezentace (15 slidů)
+│   └── sondy/                               # dílčí sondy: jeden soubor = jedna tabulka, spouští se samostatně
+│       ├── pomucky.py                       # Společné pomocníky (načtení dat, zóny, NW vyhlazení, tisk tabulek)
+│       ├── t01_kontrola_dat.py … t12_posun_strel.py
+│       └── mapy_prototyp.py                 # Ladění map (šířka jádra, úrovně izolinií, maskování)
 ├── materialy/
 │   ├── VMM-1.pdf … VMM-11.pdf               # Přednáškové podklady (reference)
 │   ├── VMM_Projekty2026.pdf                 # Zadání semestrálního projektu
 │   └── *.py, *.ipynb                        # Podklady ze cvičení
 ├── vystupy/
+│   ├── doporuceni_pro_trenery.md            # HLAVNÍ VÝSTUP skriptu 2 – doporučení pro trenéry
+│   ├── mapy_xg_zakonceni.png                # Mapy útočné poloviny s izoliniemi průměrného xG podle zakončení
+│   ├── mapy_xg_rozdil.png                   # Mapa párového rozdílu (pravá − levá, pravá − hlava, levá − hlava)
+│   ├── mapy_konverze_vs_xg.png              # Mapa rozdílu skutečných gólů a xG podle typu zakončení
+│   ├── sondy/mapy_xg_prototyp.png           # Průběžné vyladění map z kody/sondy/mapy_prototyp.py
 │   ├── 01_mapa_strel.png                    # Prostorová mapa střel na celém fotbalovém hřišti (105 × 68 m)
 │   ├── 01b_hist_xG.png                      # Histogram očekávaných gólů (xG) s pravostrannou asymetrií
 │   ├── 01c_kde_hriste.png                   # 2D KDE vrstevnice prostorové hustoty střelby na hřišti (VMM-3/4)
@@ -51,6 +61,34 @@ VMM_projekt_03/
 
 ---
 
+## Poznámka ke starším grafům
+
+Soubory `01_*.png` … `07b_*.png` a `tabulka_*.csv` vyšly ze **starší** verze skriptu 2, která kromě statistik kreslila dvanáct grafů. Současná verze počítá všechny vícerozměrné metody a tiskne je do konzole, ale do souborů už kreslí jen dvě mapy xG a píše doporučení pro trenéry. `kody/vytvor_prezentaci.py` se grafy stále krmí z uložených PNG, proto zůstávají v repozitáři — když je smažete, prezentaci už nespustíte.
+
+Čísla v konsoli i v doporučeních se tím nezměnila: zachované metody (Shapiro-Wilk, Levene, Henze-Zirkler, Mahalanobis, Spearman + parciální korelace, Welch ANOVA, Kruskal-Wallis, Boxovo M, MANOVA, Tukey HSD, PCA, Varimax, Ward/K-means, logit + ROC) dávají stejné hodnoty jako dříve.
+
+---
+
+## Metodika skriptu 2: vícerozměrné metody vedou k doporučením
+
+Všechny kroky běží na **729 střelách bez penalt** (penalt je 6 a u konverze by zkreslily vše). Polohu střely
+popisují vzdálenost, úhel a boční odchylka od osy; xG do PCA ani shlukování nevstupuje, protože je z polohy spočítané.
+
+| Krok | Metody | Na jakou otázku odpovídá | Doporučení |
+| :--- | :--- | :--- | :--- |
+| **1 Diagnostika** | Shapiro-Wilk, Henze-Zirkler, Mahalanobis D², Levene | Smíme předpokládat normalitu a shodné rozptyly? (ne → robustní metody) | volba metod |
+| **2 Struktura polohy** | Spearman, parciální korelace, PCA, faktorová analýza (Varimax), logit gólu na faktorových skórech | Rozhoduje hloubka, nebo šířka? | 1, 2 |
+| **3 Shlukování** | Ward (k = 4), kontrola K-means (ARI), silueta, χ², logit vzdálenosti | Jaké typy pozic existují, odkud střílet? | 1, tabulka D |
+| **4 Typ zakončení** | Boxův M, MANOVA (Pillai), Welch ANOVA, Games-Howell, χ² | Liší se noha a hlava tím, odkud se střílí? | 4 |
+| **5 Modely** | Logistická regrese gólu, regrese logitu xG (HC3), křížově validované AUC | Co rozhoduje při stejné poloze (zakončení, akce, situace)? | 3, 4, 5, 6 |
+| **6 Střelci** | Kruskal-Wallis | Liší se hráči výběrem pozic? | 6 |
+| **7–9 Mapy** | Nadaraya-Watsonovo jádrové vyhlazení, bodový z-test | Kde na hřišti se efekty projevují? | 1, 4, 5 |
+
+Oproti předchozí verzi: Tukey HSD nahradil Games-Howell (rozptyly nejsou shodné), z PCA a shlukování
+bylo vyřazeno xG, z logistické regrese minuta zápasu (přibyla akce před střelou a situace) a vše běží bez penalt.
+
+---
+
 ## Metodický přehled a vazba na přednášky VMM
 
 | Fáze | Přednáška VMM | Aplikovaná metoda | Klíčový výstup / Artefakt |
@@ -64,6 +102,7 @@ VMM_projekt_03/
 | **7 – PCA & Faktorová analýza** | VMM-7, 8, 9 | KMO míra vzorkové adekvátnosti, Bartlettův test sférickosti, Scree plot (Kaiserovo pravidlo), 2D Biplot, Faktorová analýza s ortogonální rotací Varimax pro odhalení skrytých faktorů. | `05b_biplot_pca.png`, `05c_fa_varimax_loadings.png` |
 | **8 – Shluková analýza** | VMM-11 | Wardovo aglomerativní hierarchické shlukování (cut $k=3$), K-means shlukování ($k=3$) standardizovaných prostorových proměnných na fotbalovém hřišti. | `06b_mapa_shluku.png` |
 | **9 – Logistická regrese & ROC** | VMM-4, 5 | Jednorozměrná sigmoidální křivka šance na gól v závislosti na vzdálenosti, vícerozměrný logit model s typem zakončení, ROC křivka a vyhodnocení diskriminační schopnosti (AUC) ve srovnání s xG. | `07b_logisticka_krivka.png`, `tabulka_hypotezy.csv` |
+| **10 – Jadrové vyhlazení xG & izolinie pro praxi** | VMM-3, 4 (jádrový odhad) | Nadaraya-Watsonova regresní plocha průměrného xG s Gaussovským jádrem; šířka jádra podle leave-one-out MSE (validace preferuje 3 m, mapy se kreslí při 8 m pro čitelnost); maskování jádrovou masou (součet vah v okolí bodu ≥ 2 střely), u párové mapy rozdílu navíc 95% hladinou významnosti; Wilsonovy intervaly u konverzí. | `mapy_xg_zakonceni.png`, `mapy_xg_rozdil.png`, `doporuceni_pro_trenery.md` |
 
 ---
 
@@ -93,6 +132,7 @@ VMM_projekt_03/
 Doporučeno Python 3.10+ s vědeckými knihovnami:
 ```bash
 pip install pandas numpy scipy statsmodels scikit-learn seaborn matplotlib pingouin mplsoccer python-pptx
+# nebo použijte připravené prostředí projektu: .venv/bin/python kody/02_analyza.py
 ```
 
 ### Postup spuštění ve 3 krocích
@@ -103,11 +143,20 @@ Načte surová data, vyřadí vlastní góly a chybějící souřadnice, přepo�
 python kody/01_predzpracovani.py
 ```
 
-#### Krok 2 – Vícerozměrná statistická analýza a generování grafů
-Provede kompletní diagnostiku, testování hypotéz a vygeneruje grafické a tabulkové výstupy do složky `vystupy/`:
+#### Krok 2 – Statistik, mapy a doporučení pro trenéry
+Provede kompletní diagnostiku a testování hypotéz (ty vypíše do konzole) a do `vystupy/` zapíše **jednotný výstup pro praxi** — `doporuceni_pro_trenery.md` a dvě mapy xG. Trvá ~2 s:
 ```bash
 python kody/02_analyza.py
 ```
+
+#### Krok 2b – Dílčí sondy (volitelné)
+Každá tabulka má vlastní soubor, takže ji lze spočítat a upravit samostatně bez toho, aby se přepisoval hlavní výstup:
+```bash
+python kody/sondy/t06_hlava_vs_noha.py     # hlava vs. noha při stejné vzdálenosti
+python kody/sondy/t11_lift_plocha.py       # kde je které zakončení v výhodě (maskováno SE)
+python kody/sondy/mapy_prototyp.py         # ladění šířky jádra a úrovní izolinií map
+```
+Sondy se tvrdí čísly ve stejných tabulkách jako doporučení — když se liší, je bug v jedné z nich.
 
 #### Krok 3 – Vygenerování prezentace
 Sestaví 15slidovou prezentaci s vloženými grafy a statistickými verdikty do `prezentace/prezentace_strelecka_uspesnost.pptx`:
